@@ -175,6 +175,12 @@ const ICON_PATHS = {
     ["path", { d: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" }],
     ["path", { d: "M21 3v5h-5" }],
   ],
+  handoff: [
+    ["path", { d: "M17 4l3 3-3 3" }],
+    ["path", { d: "M4 11V9a2 2 0 0 1 2-2h14" }],
+    ["path", { d: "M7 20l-3-3 3-3" }],
+    ["path", { d: "M20 13v2a2 2 0 0 1-2 2H4" }],
+  ],
 };
 
 // Seti UI (MIT, jesseweed/seti-ui / VS Code theme-seti) 风格文件类型图标
@@ -3365,6 +3371,45 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   line-height: 1.45;
 }
 
+.gb-session-handoff-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+.gb-session-handoff-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink-sec);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.gb-session-handoff-btn:hover:not(:disabled) {
+  background: var(--cobalt-soft);
+  border-color: color-mix(in srgb, var(--cobalt) 45%, transparent);
+  color: var(--cobalt-ink);
+}
+
+.gb-session-handoff-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.gb-handoff-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 /* ========================================================
  * 7. 仓库版本更新提醒（克制角标 + 设置抽屉横幅 + 底部版本行）
  * ======================================================== */
@@ -4437,8 +4482,10 @@ function formatTicketMarker(token) {
   return `会话编号：${token}`;
 }
 
-function ticketAddition(before, token, headerMode) {
-  return (before.trim() ? "\n" : "") + formatTicketMarker(token) + (headerMode ? "\n\n" : "");
+function ticketAddition(before, token, headerMode, promptText = "") {
+  const cleanPrompt = String(promptText ?? "").trim();
+  const body = cleanPrompt ? `${formatTicketMarker(token)}\n${cleanPrompt}` : formatTicketMarker(token);
+  return (before.trim() ? "\n" : "") + body + (headerMode || cleanPrompt ? "\n\n" : "");
 }
 
 function extractTicketTokens(text) {
@@ -4495,8 +4542,9 @@ function appendPlainLine(editor, doc, line) {
   return false;
 }
 
-export function fillChatTicketDraft(editor, token, doc = document, { headerMode = false } = {}) {
+export function fillChatTicketDraft(editor, token, doc = document, { headerMode = false, promptText = "" } = {}) {
   const cleanToken = String(token ?? "").trim();
+  const cleanPrompt = String(promptText ?? "").trim();
   if (!TICKET_VALUE_RE.test(cleanToken)) throw new Error(tr("overlay.errInvalidToken"));
   const before = getEditorPlainText(editor);
   const existingTokens = extractTicketTokens(before);
@@ -4507,7 +4555,7 @@ export function fillChatTicketDraft(editor, token, doc = document, { headerMode 
   moveCaretToEnd(editor, doc);
   const lexical = isLexicalEditor(editor);
   if (lexical || editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
-    const addition = ticketAddition(before, cleanToken, headerMode);
+    const addition = ticketAddition(before, cleanToken, headerMode, cleanPrompt);
     if (lexical) return insertLexicalText(editor, doc, addition);
     editor.setRangeText(addition, before.length, before.length, "end");
     editor.dispatchEvent(makeInputEvent("input", "insertText", addition));
@@ -4517,15 +4565,21 @@ export function fillChatTicketDraft(editor, token, doc = document, { headerMode 
   // 方案 3 自然多行抬头：
   // - headerMode（紧随 @工具芯片 后）：芯片换行 -> 「会话编号：...」 -> 空一行 -> 正文起始行
   // - 普通模式（单独点「填入凭证」）：若有草稿则另起一行写入「会话编号：...」
-  if (headerMode) {
+  if (headerMode || cleanPrompt) {
     const break1Fallback = before.trim().length > 0 ? appendParagraphBreak(editor, doc) : false;
     const lineFallback = appendPlainLine(editor, doc, marker);
+    let promptBreakFallback = false;
+    let promptLineFallback = false;
+    if (cleanPrompt) {
+      promptBreakFallback = appendParagraphBreak(editor, doc);
+      promptLineFallback = appendPlainLine(editor, doc, cleanPrompt);
+    }
     const break2Fallback = appendParagraphBreak(editor, doc, { blank: true });
     const break3Fallback = appendParagraphBreak(editor, doc);
-    if (lineFallback) {
-      const inp = makeInputEvent("input", "insertText", marker);
+    if (lineFallback || promptLineFallback) {
+      const inp = makeInputEvent("input", "insertText", cleanPrompt ? `${marker}\n${cleanPrompt}` : marker);
       if (inp) editor.dispatchEvent(inp);
-    } else if (break1Fallback || break2Fallback || break3Fallback) {
+    } else if (break1Fallback || promptBreakFallback || break2Fallback || break3Fallback) {
       const inp = makeInputEvent("input", "insertParagraph", null);
       if (inp) editor.dispatchEvent(inp);
     }
@@ -5560,6 +5614,138 @@ export function isCodeInModelReply(codeEl) {
   return Boolean(codeEl.closest(MODEL_REPLY_SELECTOR));
 }
 
+const HANDOFF_USER_TURN_LABEL_RE = /^(?:[你您](?:\s*\(\s*第\s*\d+\s*[轮輪]\s*\))?|You(?:\s*\(\s*Turn\s+\d+\s*\))?)$/i;
+const HANDOFF_SKIP_ATTRS = [
+  "data-gb-turn-progress",
+  "data-gb-file-cards",
+  "data-gb-reveal-btn",
+  "data-gb-inline-host",
+];
+
+function extractCleanHandoffNodeText(node, isModel = false) {
+  if (!node) return "";
+  if (typeof node === "string") return node;
+  if (node.nodeType === 3) {
+    return String(node.nodeValue ?? "");
+  }
+  if (node.nodeType !== 1) return "";
+  const tag = String(node.tagName || "").toLowerCase();
+  if (tag === "script" || tag === "style" || tag === "noscript" || tag === "svg" || tag === "button") {
+    return "";
+  }
+  for (const attr of HANDOFF_SKIP_ATTRS) {
+    if (node.hasAttribute?.(attr)) return "";
+  }
+  const cls = typeof node.className === "string" ? node.className : "";
+  if (cls && /\bgb-(?:turn-progress|file-cards|path-reveal|inline-progress)\b/.test(cls)) {
+    return "";
+  }
+  if (tag === "br") return "\n";
+  if (isModel && (tag === "code" || tag === "pre")) {
+    const rawCode = String(node.textContent ?? "");
+    if (parseFileCardsBlock(rawCode) !== null) return "";
+  }
+  const children = node.childNodes ?? node.children;
+  let out = "";
+  if (!children || children.length === 0) {
+    out = String(node.textContent ?? "");
+  } else {
+    for (let i = 0; i < children.length; i++) {
+      out += extractCleanHandoffNodeText(children[i], isModel);
+    }
+  }
+  if (tag === "p" || tag === "div" || tag === "li" || tag === "pre" || /^h[1-6]$/.test(tag)) {
+    return out.endsWith("\n") ? out : `${out}\n`;
+  }
+  return out;
+}
+
+function cleanExtractedTurnText(rawText, role, connectorName = "") {
+  let text = String(rawText ?? "")
+    .replace(/\ufeff/g, "")
+    .replace(/\u200b/g, "")
+    .replace(/\r\n?/g, "\n");
+  if (role === "user") {
+    text = text.replace(TICKET_MARKER, "");
+    const names = ["Gemini Bridge", String(connectorName || "").trim()].filter(Boolean);
+    for (const name of names) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      text = text.replace(new RegExp(`^\\s*@?${escaped}\\s*(?:\\n+|$)`, "i"), "");
+    }
+  } else {
+    text = text.replace(/```(?:text)?\s*\nGB_FILES_V1\n[\s\S]*?```/g, "");
+    text = text.replace(/(?:^|\n)GB_FILES_V1\n\{[^\n]*\}\s*(?=\n|$)/g, "\n");
+  }
+  return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function extractConversationTurnsForHandoff(doc = document, { connectorName = "" } = {}) {
+  if (!doc || typeof doc.querySelectorAll !== "function") {
+    return { title: "", turns: [] };
+  }
+  const selector = [
+    "user-query",
+    '[data-message-author-role="user"]',
+    '[data-test-id="user-query"]',
+    "section[aria-label]",
+    "model-response",
+    '[data-message-author-role="model"]',
+    '[data-message-author-role="assistant"]',
+    '[data-test-id="model-response"]',
+  ].join(", ");
+  const rawNodes = Array.from(doc.querySelectorAll(selector));
+  const collected = [];
+  for (const node of rawNodes) {
+    if (!node) continue;
+    if (collected.some((prev) => prev.node.contains?.(node))) continue;
+    const tag = String(node.tagName || "").toUpperCase();
+    const authorRole = node.getAttribute?.("data-message-author-role") || "";
+    const testId = node.getAttribute?.("data-test-id") || "";
+    let role = "";
+    if (
+      tag === "MODEL-RESPONSE" ||
+      authorRole === "model" ||
+      authorRole === "assistant" ||
+      testId === "model-response"
+    ) {
+      role = "model";
+    } else if (
+      tag === "USER-QUERY" ||
+      authorRole === "user" ||
+      testId === "user-query"
+    ) {
+      if (node.closest?.(MODEL_REPLY_SELECTOR)) continue;
+      role = "user";
+    } else if (tag === "SECTION") {
+      if (node.closest?.(MODEL_REPLY_SELECTOR)) continue;
+      if (!node.closest?.("article")) continue;
+      const label = String(node.getAttribute?.("aria-label") || "").normalize("NFKC").trim();
+      if (!HANDOFF_USER_TURN_LABEL_RE.test(label)) continue;
+      role = "user";
+    }
+    if (!role) continue;
+    const target =
+      role === "model"
+        ? node.querySelector?.(".markdown-main-panel, .markdown, message-content, .model-response-text, .response-content") || node
+        : node.querySelector?.(".query-text, user-query-content") || node;
+    const raw = extractCleanHandoffNodeText(target, role === "model");
+    const cleaned = cleanExtractedTurnText(raw, role, connectorName);
+    if (!cleaned) continue;
+    collected.push({ node, role, text: cleaned });
+  }
+  const turns = collected.map(({ role, text }) => ({ role, text }));
+  let rawTitle = String(doc.title ?? "").trim();
+  rawTitle = rawTitle
+    .replace(/\s*[-–—|·]\s*(?:Google\s+)?Gemini\s*$/i, "")
+    .replace(/^(?:Google\s+)?Gemini$/i, "")
+    .trim();
+  if (!rawTitle && turns.length > 0) {
+    const firstUser = turns.find((item) => item.role === "user") || turns[0];
+    rawTitle = firstUser.text.replace(/\s+/g, " ").trim().slice(0, 48);
+  }
+  return { title: rawTitle.slice(0, 80), turns };
+}
+
 const POSIX_ROOT_PREFIX_RE =
   /^\/(home|mnt|Users|tmp|var|opt|srv|media|run|workspace|workspaces|projects|data|etc|usr|root|Volumes)\//;
 const WINDOWS_ABS_PATH_RE = /^[a-zA-Z]:[\\/][^<>:"|?*\r\n]+$/;
@@ -5744,6 +5930,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     connectorName: "",
     connectorNameDraft: "",
     activatingConnector: false,
+    handoffSaving: false,
     connectorDraftActive: false, // 当前输入框内是否实时挂载着目标芯片
     activatedChatPaths: new Set(), // 当前已挂载过工具的会话路径（持久化至 localStorage）
     deactivatedChatPaths: new Set(), // 主动取消激活的会话路径（持久化至 localStorage，覆盖后端会话记录兜底）
@@ -6695,7 +6882,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
-  async function fillCurrentChatTicketLocked(pathname, cid, fallbackDraftToken = null, { headerMode = false, mention = "" } = {}) {
+  async function fillCurrentChatTicketLocked(
+    pathname,
+    cid,
+    fallbackDraftToken = null,
+    { headerMode = false, mention = "", handoff = null } = {}
+  ) {
     const editor = findComposerEditor(document, cachedFound?.pill || null);
     if (!editor || !cid) throw new Error(tr("overlay.errSelectConnAndEditor"));
     const lexical = isLexicalEditor(editor);
@@ -6716,7 +6908,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       homeDraftKey ??= "draft:" + crypto.randomUUID();
       key = homeDraftKey;
       draftToken = extractTicketTokens(getEditorPlainText(editor))[0] || fallbackDraftToken || undefined;
-    } else if (!isAgentUrlPath(pathname)) {
+    } else if (!isAgentUrlPath(pathname) && !handoff) {
       reply = await transport.chatTicket(cid, key, null, true);
       assertCurrentEditor();
       if (!reply.sessionToken) {
@@ -6725,9 +6917,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         draftToken = findExistingTicketInUserTurns(turns);
       }
     }
-    // /agent 是账号下唯一的常驻会话。直接按原路径取回或签发，不依赖普通聊天的历史节点。
-    if (!reply?.sessionToken) reply = await transport.chatTicket(cid, key, draftToken);
+    if (handoff?.id && typeof transport.acceptSessionHandoff === "function") {
+      reply = await transport.acceptSessionHandoff(cid, key, handoff.id, draftToken || null);
+    } else if (!reply?.sessionToken) {
+      // /agent 是账号下唯一的常驻会话。直接按原路径取回或签发，不依赖普通聊天的历史节点。
+      reply = await transport.chatTicket(cid, key, draftToken);
+    }
     assertCurrentEditor();
+    if (handoff && reply?.project && state.dashboard?.projects?.some((p) => p.id === reply.project)) {
+      state.selectedProjectId = reply.project;
+      syncPolicySelection(true);
+    }
     const pending = state.pendingSessionProject;
     if (
       pending?.cid === cid &&
@@ -6749,8 +6949,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       assertCurrentEditor();
       if (!ready) throw new Error(tr("overlay.errCannotInsert"));
     }
+    const promptText = handoff
+      ? handoff.title
+        ? tr("overlay.handoffDraftPrompt", { title: handoff.title })
+        : tr("overlay.handoffDraftPromptUntitled")
+      : "";
     const before = lexical ? getEditorPlainText(editor) : "";
-    fillChatTicketDraft(editor, reply.sessionToken, document, { headerMode });
+    fillChatTicketDraft(editor, reply.sessionToken, document, { headerMode, promptText });
     if (lexical) {
       const containsTicket = (text) => {
         const tokens = extractTicketTokens(text);
@@ -6762,7 +6967,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (!written && document.activeElement === editor && document.getSelection?.()?.isCollapsed &&
           getEditorPlainText(editor) === before &&
           !extractTicketTokens(before).length) {
-        const addition = ticketAddition(before, reply.sessionToken, headerMode);
+        const addition = ticketAddition(before, reply.sessionToken, headerMode, promptText);
         if (insertLexicalBeforeInput(editor, document, addition)) {
           written = await waitForStableEditor(editor, containsTicket);
           assertCurrentEditor();
@@ -6773,7 +6978,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (isHomeUrlPath(pathname)) {
       pendingHomeTicket = { cid, token: reply.sessionToken, marker: formatTicketMarker(reply.sessionToken) };
     }
-    showToast(tr("overlay.toastTokenFilled"), "ok");
+    showToast(tr(handoff ? "overlay.toastHandoffResumed" : "overlay.toastTokenFilled"), "ok");
     refreshAll(false, true);
   }
   function loadPathSet(key, targetSet, fallbackStorage = null) {
@@ -7041,7 +7246,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     renderBottom();
   }
 
-  async function updateDesktopConnector(name, active) {
+  async function updateDesktopConnector(name, active, handoff = null) {
     if (state.activatingConnector) return { status: "busy" };
     const version = ++connectorVersion;
     state.activatingConnector = true;
@@ -7049,7 +7254,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     renderBottom();
     try {
       const cid = state.selectedConnectionId;
-      const result = await transport.setConnector(name, active, cid);
+      const promptText = handoff
+        ? handoff.title
+          ? tr("overlay.handoffDraftPrompt", { title: handoff.title })
+          : tr("overlay.handoffDraftPromptUntitled")
+        : "";
+      const result =
+        handoff && typeof transport.acceptDesktopHandoff === "function"
+          ? await transport.acceptDesktopHandoff(name, cid, handoff.id, promptText)
+          : await transport.setConnector(name, active, cid);
       if (destroyed || version !== connectorVersion || cid !== state.selectedConnectionId) return;
       if (!result?.available || result.active !== active) {
         throw new Error(result?.message || tr(result?.available ? "overlay.toastActivateFailed" : "overlay.toastNoEditor"));
@@ -7063,7 +7276,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.connectorDraftActive = active;
       if (active) triggerActivateMorph();
       if (result.ticketError) showToast(result.ticketError, "error");
-      else if (result.ticketFilled) showToast(tr("overlay.toastTokenFilled"), "ok");
+      else if (result.ticketFilled) showToast(tr(handoff ? "overlay.toastHandoffResumed" : "overlay.toastTokenFilled"), "ok");
       return { status: active ? "activated" : "deactivated" };
     } catch (err) {
       if (!destroyed && version === connectorVersion) {
@@ -7118,10 +7331,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return res;
   }
 
-  async function triggerActivateConnector(overrideName = "") {
+  async function triggerActivateConnector(overrideName = "", { handoff = null } = {}) {
     if (state.activatingConnector) return { status: "busy" };
     const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
-    if (toolbarOnly) return updateDesktopConnector(targetName, true);
+    if (toolbarOnly) return updateDesktopConnector(targetName, true, handoff);
     state.activatingConnector = true;
     const activationPath = location.pathname;
     const activationCid = state.selectedConnectionId;
@@ -7130,7 +7343,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     renderBottom();
     renderTop();
     try {
-      const shouldFillTicket = Boolean(state.dashboard?.capabilities?.sessionTickets && transport.chatTicket);
+      const shouldFillTicket = Boolean(
+        state.dashboard?.capabilities?.sessionTickets &&
+          (handoff ? transport.acceptSessionHandoff : transport.chatTicket)
+      );
       let ticketFilledInHook = false;
       const res = await activateGeminiConnector({
         doc: document,
@@ -7140,7 +7356,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         beforeRestore: shouldFillTicket
           ? async ({ stashedDraft, name }) => {
               const stashedToken = stashedDraft ? extractTicketTokens(stashedDraft)[0] || null : null;
-              await fillCurrentChatTicket(activationPath, activationCid, stashedToken, { headerMode: true, mention: name });
+              await fillCurrentChatTicket(activationPath, activationCid, stashedToken, {
+                headerMode: true,
+                mention: name,
+                handoff,
+              });
               ticketFilledInHook = true;
             }
           : null,
@@ -7160,9 +7380,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           triggerActivateMorph();
         }
         if (shouldFillTicket && !ticketFilledInHook) {
-          await fillCurrentChatTicket(activationPath, activationCid, null, { mention: res.name });
+          await fillCurrentChatTicket(activationPath, activationCid, null, { mention: res.name, handoff });
         } else if (ticketFilledInHook) {
-          // fillCurrentChatTicket 已提示「凭证已填入草稿，请检查后发送」
+          // fillCurrentChatTicket 已提示草稿就绪
         } else if (res.status === "already_active") {
           showToast(tr("overlay.toastAlreadyAttached", { name: res.name }), "ok");
         } else if (res.autoDetected) {
@@ -7196,6 +7416,70 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (destroyed) return;
       state.activatingConnector = false;
       renderAll();
+    }
+  }
+
+  function canUseSessionHandoff(dash = state.dashboard) {
+    return Boolean(dash?.capabilities?.sessionHandoff) && typeof transport.saveSessionHandoff === "function";
+  }
+
+  async function saveCurrentChatHandoff() {
+    if (state.handoffSaving || !canUseSessionHandoff()) return;
+    const dash = state.dashboard;
+    const curPath = currentChatPath(dash);
+    if (isHomeUrlPath(curPath)) return;
+    const curSess = currentChatSession(dash);
+    const extracted = desktop
+      ? { title: curSess?.name || "", turns: [] }
+      : extractConversationTurnsForHandoff(document, { connectorName: effectiveConnectorName() });
+    if (!desktop && extracted.turns.length === 0 && !curSess) {
+      showToast(tr("overlay.errHandoffEmpty"), "error");
+      return;
+    }
+    state.handoffSaving = true;
+    renderAll();
+    try {
+      const cid = curSess?.cid || state.selectedConnectionId || dash?.connections?.[0]?.id || undefined;
+      const project =
+        curSess?.project ??
+        (state.selectedProjectId && dash?.projects?.some((p) => p.id === state.selectedProjectId)
+          ? state.selectedProjectId
+          : undefined);
+      const reply = await transport.saveSessionHandoff({
+        ...(cid ? { cid } : {}),
+        path: curPath,
+        title: extracted.title || curSess?.name || "",
+        turns: extracted.turns,
+        ...(project ? { project } : {}),
+        ...(curSess?.mode ? { mode: curSess.mode } : {}),
+      });
+      const count = reply?.handoff?.turnCount ?? extracted.turns.length;
+      showToast(
+        count > 0
+          ? tr("overlay.toastHandoffSaved", { count })
+          : tr("overlay.toastHandoffSavedProgress"),
+        "ok"
+      );
+      await refreshAll(false, true);
+    } catch (error) {
+      if (!destroyed) showToast(error?.message || tr("overlay.errHandoffFailed"), "error");
+    } finally {
+      state.handoffSaving = false;
+      if (!destroyed) renderAll();
+    }
+  }
+
+  async function dismissPendingHandoff(handoffId) {
+    if (!handoffId || typeof transport.dismissSessionHandoff !== "function") return;
+    try {
+      await transport.dismissSessionHandoff(handoffId);
+      if (state.dashboard?.pendingHandoff?.id === handoffId) {
+        state.dashboard.pendingHandoff = null;
+      }
+      showToast(tr("overlay.toastHandoffDismissed"), "info");
+      await refreshAll(false, true);
+    } catch (error) {
+      if (!destroyed) showToast(error?.message || tr("overlay.errHandoffFailed"), "error");
     }
   }
 
@@ -10572,6 +10856,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             });
             seg.append(btn);
           }
+          const canHandoffInDrawer =
+            !isHomeUrlPath(currentChatPath(dash)) &&
+            canUseSessionHandoff(dash);
           body.append(
             el("div", { class: "gb-session-box", "data-section": "session-mode" }, [
               el("div", { class: "gb-session-head" }, [
@@ -10591,6 +10878,34 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
                   ? tr("overlay.sessionPermDescActive")
                   : tr("overlay.sessionPermDescNoTicket"),
               }),
+              canHandoffInDrawer
+                ? el("div", { class: "gb-session-handoff-row" }, [
+                    (() => {
+                      const handoffBtn = el(
+                        "button",
+                        {
+                          type: "button",
+                          class: "gb-session-handoff-btn",
+                          "data-action": "drawer-prepare-handoff",
+                          disabled: state.handoffSaving,
+                          title: tr("overlay.barHandoffSaveTitle"),
+                        },
+                        [
+                          svgIcon("handoff", 12),
+                          el("span", {
+                            text: state.handoffSaving
+                              ? tr("overlay.sessionHandoffSaving")
+                              : tr("overlay.sessionHandoffBtn"),
+                          }),
+                        ]
+                      );
+                      handoffBtn.addEventListener("click", () => {
+                        saveCurrentChatHandoff();
+                      });
+                      return handoffBtn;
+                    })(),
+                  ])
+                : null,
             ])
           );
         }
@@ -12474,6 +12789,71 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
     const right = el("div", { class: "gb-bar-right" });
     if (svcState === "ready" && !needsPair) {
+      const curBarPathForHandoff = currentChatPath(dash);
+      const pendingHandoff = dash?.pendingHandoff;
+      const canAcceptHandoff = toolbarOnly
+        ? typeof transport.acceptDesktopHandoff === "function"
+        : typeof transport.acceptSessionHandoff === "function";
+      if (
+        isHomeUrlPath(curBarPathForHandoff) &&
+        pendingHandoff?.id &&
+        dash?.capabilities?.sessionHandoff &&
+        canAcceptHandoff
+      ) {
+        const displayTitle = pendingHandoff.title || pendingHandoff.project || "Gemini";
+        const resumeTitle =
+          pendingHandoff.turnCount > 0
+            ? tr("overlay.barHandoffResumeTitle", { title: displayTitle, count: pendingHandoff.turnCount })
+            : tr("overlay.barHandoffResumeNoTurnsTitle", { title: displayTitle });
+        const resumeBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "gb-bar-btn",
+            "data-action": "resume-handoff",
+            "data-tone": "cobalt",
+            disabled: state.activatingConnector,
+            title: resumeTitle,
+            "aria-label": resumeTitle,
+          },
+          [
+            svgIcon("handoff", 13),
+            el("span", { text: tr("overlay.barHandoffResume") }),
+          ]
+        );
+        resumeBtn.addEventListener("click", (event) => {
+          if ((toolbarOnly || (transport.mode === "extension" && dash?.capabilities?.sessionTickets)) && !event.isTrusted) return;
+          if (toolbarOnly) {
+            triggerActivateConnector("", { handoff: pendingHandoff });
+            return;
+          }
+          const pathname = location.pathname;
+          const cid = state.selectedConnectionId;
+          triggerActivateConnector("", { handoff: pendingHandoff })
+            .then((res) => {
+              if (destroyed || location.pathname !== pathname || state.selectedConnectionId !== cid) return;
+              if (res?.status === "menu_timeout" || res?.status === "not_found" || res?.status === "needs_choice") {
+                return fillCurrentChatTicket(pathname, cid, null, { handoff: pendingHandoff });
+              }
+            })
+            .catch((err) => showToast(err.message, "error"));
+        });
+        const dismissBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "gb-bar-btn gb-bar-icon-btn",
+            "data-action": "dismiss-handoff",
+            title: tr("overlay.barHandoffDismissTitle"),
+            "aria-label": tr("overlay.barHandoffDismissTitle"),
+          },
+          [svgIcon("close", 12)]
+        );
+        dismissBtn.addEventListener("click", () => {
+          dismissPendingHandoff(pendingHandoff.id);
+        });
+        right.append(el("span", { class: "gb-handoff-group" }, [resumeBtn, dismissBtn]));
+      }
       const isActivated = isConnectorActiveNow();
       const targetConnName = effectiveConnectorName();
       const canFillTicket = dash?.capabilities?.sessionTickets && (toolbarOnly ? transport.supportsTickets : transport.chatTicket);
@@ -12595,6 +12975,25 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         );
         notesBtn.addEventListener("click", () => openOrToggleDrawer("notes"));
         right.append(notesBtn);
+      }
+
+      if (!toolbarOnly && !isHomeUrlPath(currentChatPath(dash)) && canUseSessionHandoff(dash)) {
+        const handoffBarBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "gb-bar-btn gb-bar-icon-btn",
+            "data-action": "prepare-handoff",
+            disabled: state.handoffSaving,
+            title: tr("overlay.barHandoffSaveTitle"),
+            "aria-label": tr("overlay.barHandoffSaveTitle"),
+          },
+          [svgIcon("handoff", 13)]
+        );
+        handoffBarBtn.addEventListener("click", () => {
+          saveCurrentChatHandoff();
+        });
+        right.append(handoffBarBtn);
       }
 
       // 唯一的权限与项目设置入口：用语义图标 + 色彩表达权限状态，文字仅保留项目名（仅会话覆盖时附短标）
@@ -14489,8 +14888,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             sessionTickets: Boolean(caps.sessionTickets),
             sessionModes: Boolean(caps.sessionModes),
             sessionProjects: Boolean(caps.sessionProjects),
+            sessionHandoff: Boolean(caps.sessionHandoff),
             ownerNoteScopes: Boolean(caps.ownerNoteScopes),
           },
+          handoff: state.dashboard?.pendingHandoff
+            ? [state.dashboard.pendingHandoff.id, state.dashboard.pendingHandoff.turnCount]
+            : null,
           rev: state.policyRevision,
           conns: (state.dashboard?.connections ?? []).map(c => [c.id, c.label]),
           activeCalls: (state.dashboard?.activeCalls ?? []).map((c) => [c?.id || c?.action || c?.tool, c?.sessionPath]),

@@ -20,6 +20,10 @@ SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
 CHAT_PATH = re.compile(r"/(?:u/\d+/)?(?:app/(?P<chat_id>[\w-]{1,160})|agent)")
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
+HANDOFF_TTL = 86400
+HANDOFF_MAX_TURNS = 60
+HANDOFF_MAX_TURN_CHARS = 4000
+HANDOFF_INLINE_BUDGET_CHARS = 14000
 
 
 def client_connected(directory, instance):
@@ -161,6 +165,12 @@ class Store(NoteRouting):
             "project TEXT, stage TEXT NOT NULL, summary TEXT NOT NULL, step TEXT, plan_json TEXT, "
             "need_attention INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
             "CREATE INDEX IF NOT EXISTS progress_updates_recent ON progress_updates(instance,created_at DESC)",
+            "CREATE TABLE IF NOT EXISTS session_handoffs("
+            "id TEXT PRIMARY KEY, instance TEXT NOT NULL, source_cid TEXT, source_path TEXT, source_token TEXT, "
+            "title TEXT NOT NULL DEFAULT '', project TEXT, mode TEXT NOT NULL DEFAULT 'inherit', "
+            "turns_json TEXT NOT NULL DEFAULT '[]', plan_json TEXT, summary TEXT NOT NULL DEFAULT '', "
+            "status TEXT NOT NULL DEFAULT 'ready', target_token TEXT, created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS session_handoffs_state ON session_handoffs(status,created_at DESC)",
         )
         with self.tx() as db:
             for stmt in ddl:
@@ -191,6 +201,8 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE chat_sessions ADD COLUMN project TEXT")
             if "revision" not in cols:
                 db.execute("ALTER TABLE chat_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+            if "handoff_id" not in cols:
+                db.execute("ALTER TABLE chat_sessions ADD COLUMN handoff_id TEXT")
             for tbl in ("approvals", "handles"):
                 scols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "session_token" not in scols:
@@ -344,6 +356,11 @@ class Store(NoteRouting):
                 if draft and draft["path"].startswith("draft:"):
                     if permanent:
                         db.execute("UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?", (path, cid, draft_token))
+                        if draft.get("handoffId"):
+                            db.execute(
+                                "UPDATE session_handoffs SET status='claimed', target_token=? WHERE id=? AND status='ready'",
+                                (draft_token, draft["handoffId"]),
+                            )
                         for tbl in ("active_tool_calls", "last_tool_calls"):
                             db.execute(f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
                                        (path, instance, draft["path"]))
@@ -355,7 +372,7 @@ class Store(NoteRouting):
                     }
                 if permanent and is_gemini_target:
                     prior = db.execute(
-                        "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision, src.label "
+                        "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision, cs.handoff_id, src.label "
                         "FROM chat_sessions cs "
                         "LEFT JOIN connections src ON src.id = cs.cid "
                         "WHERE cs.token = ? LIMIT 1",
@@ -391,6 +408,11 @@ class Store(NoteRouting):
                                     "UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?",
                                     (path, prior["cid"], draft_token),
                                 )
+                                if prior["handoff_id"]:
+                                    db.execute(
+                                        "UPDATE session_handoffs SET status='claimed', target_token=? WHERE id=? AND status='ready'",
+                                        (draft_token, prior["handoff_id"]),
+                                    )
                                 for tbl in ("active_tool_calls", "last_tool_calls"):
                                     db.execute(
                                         f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
@@ -455,7 +477,8 @@ class Store(NoteRouting):
         if not isinstance(token, str):
             return None
         row = db.execute(
-            "SELECT cid, chat_path, token, mode, project, revision FROM chat_sessions WHERE cid=? AND token=?", (cid, token)
+            "SELECT cid, chat_path, token, mode, project, revision, handoff_id FROM chat_sessions WHERE cid=? AND token=?",
+            (cid, token),
         ).fetchone()
         if not row:
             return None
@@ -466,6 +489,7 @@ class Store(NoteRouting):
             "mode": row["mode"],
             "project": row["project"],
             "revision": row["revision"],
+            "handoffId": row["handoff_id"],
         }
 
     @classmethod
@@ -474,7 +498,7 @@ class Store(NoteRouting):
             return session
         if isinstance(token, str) and token:
             row = db.execute(
-                "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision "
+                "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision, cs.handoff_id "
                 "FROM chat_sessions cs "
                 "JOIN connections target ON target.id=? "
                 "JOIN current_links cl_target ON cl_target.cid=target.id "
@@ -492,6 +516,7 @@ class Store(NoteRouting):
                     "mode": row["mode"],
                     "project": row["project"],
                     "revision": row["revision"],
+                    "handoffId": row["handoff_id"],
                 }
         return None
 
@@ -1351,4 +1376,356 @@ class Store(NoteRouting):
                 for r in rows[:30]
             ],
             "nextCursor": str(rows[29]["seq"]) if len(rows) > 30 else None,
+        }
+
+    @staticmethod
+    def _clean_handoff_text(value, max_chars):
+        raw = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = "".join(
+            ch for ch in raw if ch in ("\n", "\t") or unicodedata.category(ch) not in {"Cc", "Cs"}
+        ).strip()
+        if len(cleaned) <= max_chars:
+            return cleaned
+        return cleaned[: max(0, max_chars - 1)] + "…"
+
+    @classmethod
+    def _normalize_handoff_turns(cls, turns):
+        if turns is None:
+            return []
+        if not isinstance(turns, list):
+            raise Problem("invalid_request", "turns must be a list")
+        normalized = []
+        for entry in turns:
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip().lower()
+            if role == "assistant":
+                role = "model"
+            if role not in ("user", "model"):
+                continue
+            text = cls._clean_handoff_text(entry.get("text"), HANDOFF_MAX_TURN_CHARS)
+            if not text:
+                continue
+            normalized.append({"role": role, "text": text})
+        return normalized[-HANDOFF_MAX_TURNS:]
+
+    @staticmethod
+    def _handoff_summary(row):
+        try:
+            turns = json.loads(row["turns_json"]) if row["turns_json"] else []
+            if not isinstance(turns, list):
+                turns = []
+        except (TypeError, ValueError):
+            turns = []
+        try:
+            plan = json.loads(row["plan_json"]) if row["plan_json"] else []
+            if not isinstance(plan, list):
+                plan = []
+        except (TypeError, ValueError):
+            plan = []
+        return {
+            "id": row["id"],
+            "title": row["title"] or "",
+            "sourcePath": row["source_path"],
+            "sourceToken": row["source_token"],
+            "project": row["project"],
+            "mode": row["mode"] or "inherit",
+            "turnCount": len(turns),
+            "hasPlan": bool(plan),
+            "summary": row["summary"] or "",
+            "status": row["status"],
+            "createdAt": stamp(row["created_at"]),
+            "expiresAt": stamp(row["expires_at"]),
+        }
+
+    def pending_handoff(self):
+        now = time.time()
+        with self.read_tx() as db:
+            row = db.execute(
+                "SELECT * FROM session_handoffs WHERE status='ready' AND expires_at>? ORDER BY created_at DESC LIMIT 1",
+                (now,),
+            ).fetchone()
+            return self._handoff_summary(row) if row else None
+
+    def save_session_handoff(
+        self,
+        instance,
+        *,
+        cid=None,
+        path=None,
+        title="",
+        turns=None,
+        project=None,
+        mode=None,
+        projects=None,
+    ):
+        clean_cid = cid.strip() if isinstance(cid, str) and cid.strip() else None
+        clean_path = path.strip() if isinstance(path, str) and path.strip() else None
+        if clean_path is not None and not CHAT_PATH.fullmatch(clean_path) and not re.fullmatch(
+            r"draft:[0-9a-f-]{36}", clean_path
+        ):
+            raise Problem("invalid_request", self._text("session.invalid_path"))
+        if mode is not None and mode not in SESSION_MODES:
+            raise Problem("invalid_request", self._text("session.invalid_mode"))
+        if project is not None and not isinstance(project, str):
+            raise Problem("invalid_request", self._text("session.invalid_project"))
+        explicit_project = project.strip() if isinstance(project, str) and project.strip() else None
+        if explicit_project is not None and projects is not None and explicit_project not in projects:
+            raise Problem("not_found", self._text("workspace.not_found", project_id=explicit_project))
+        norm_turns = self._normalize_handoff_turns(turns)
+        clean_title = " ".join(self._clean_handoff_text(title, 120).split())[:80]
+        now = time.time()
+        with self.tx() as db:
+            sess_row = None
+            if clean_cid and clean_path:
+                sess_row = db.execute(
+                    "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, sn.name "
+                    "FROM chat_sessions cs LEFT JOIN session_names sn ON sn.token=cs.token "
+                    "WHERE cs.cid=? AND cs.chat_path=?",
+                    (clean_cid, clean_path),
+                ).fetchone()
+            if sess_row is None and clean_path and not clean_path.startswith("draft:"):
+                sess_row = db.execute(
+                    "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, sn.name "
+                    "FROM chat_sessions cs LEFT JOIN session_names sn ON sn.token=cs.token "
+                    "WHERE cs.chat_path=? ORDER BY cs.rowid DESC LIMIT 1",
+                    (clean_path,),
+                ).fetchone()
+            source_token = sess_row["token"] if sess_row else None
+            eff_project = explicit_project if explicit_project is not None else (sess_row["project"] if sess_row else None)
+            if eff_project is not None and projects is not None and eff_project not in projects:
+                eff_project = None
+            eff_mode = mode if mode is not None else (sess_row["mode"] if sess_row else "inherit")
+            if not clean_title and sess_row and sess_row["name"]:
+                clean_title = sess_row["name"]
+            if not clean_title and norm_turns:
+                first_user = next((item["text"] for item in norm_turns if item["role"] == "user"), norm_turns[0]["text"])
+                clean_title = " ".join(first_user.split())[:48]
+            last_summary = ""
+            plan_json = None
+            if source_token:
+                prog = db.execute(
+                    "SELECT summary, plan_json FROM progress_updates WHERE session_token=? ORDER BY created_at DESC LIMIT 1",
+                    (source_token,),
+                ).fetchone()
+                if prog:
+                    last_summary = prog["summary"] or ""
+                    plan_json = prog["plan_json"]
+            if not norm_turns and not last_summary and not plan_json and not source_token:
+                raise Problem("invalid_request", self._text("session.handoff_empty"))
+            db.execute("UPDATE session_handoffs SET status='superseded' WHERE status='ready'")
+            db.execute("DELETE FROM session_handoffs WHERE expires_at<?", (now - 86400 * 7,))
+            handoff_id = "ho_" + uuid.uuid4().hex[:16]
+            row = db.execute(
+                """INSERT INTO session_handoffs(
+                    id, instance, source_cid, source_path, source_token, title, project, mode,
+                    turns_json, plan_json, summary, status, target_token, created_at, expires_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,'ready',NULL,?,?) RETURNING *""",
+                (
+                    handoff_id,
+                    instance or "",
+                    sess_row["cid"] if sess_row else clean_cid,
+                    clean_path,
+                    source_token,
+                    clean_title,
+                    eff_project,
+                    eff_mode,
+                    json.dumps(norm_turns, ensure_ascii=False),
+                    plan_json,
+                    last_summary,
+                    now,
+                    now + HANDOFF_TTL,
+                ),
+            ).fetchone()
+            db.execute(
+                """DELETE FROM session_handoffs WHERE id NOT IN (
+                    SELECT id FROM session_handoffs ORDER BY created_at DESC LIMIT 50
+                )"""
+            )
+            return {"handoff": self._handoff_summary(row)}
+
+    def accept_session_handoff(self, instance, cid, path, handoff_id, draft_token=None, *, projects=None):
+        permanent = CHAT_PATH.fullmatch(path) if isinstance(path, str) else None
+        if not permanent and not (isinstance(path, str) and re.fullmatch(r"draft:[0-9a-f-]{36}", path)):
+            raise Problem("invalid_request", self._text("session.invalid_path"))
+        if not isinstance(cid, str) or not isinstance(handoff_id, str) or not handoff_id.strip():
+            raise Problem("invalid_request", self._text("session.invalid_connection_or_draft"))
+        if draft_token is not None and not isinstance(draft_token, str):
+            raise Problem("invalid_request", self._text("session.invalid_connection_or_draft"))
+        now = time.time()
+        with self.tx() as db:
+            if not db.execute("SELECT 1 FROM current_links WHERE instance=? AND cid=?", (instance, cid)).fetchone():
+                raise Problem("not_found", self._text("session.connection_unavailable"))
+            handoff = db.execute("SELECT * FROM session_handoffs WHERE id=?", (handoff_id.strip(),)).fetchone()
+            if not handoff or handoff["status"] == "dismissed":
+                raise Problem("not_found", self._text("session.handoff_not_found"))
+            if handoff["expires_at"] <= now:
+                raise Problem("not_found", self._text("session.handoff_expired"))
+            eff_project = handoff["project"]
+            if eff_project is not None and projects is not None and eff_project not in projects:
+                eff_project = None
+            eff_mode = handoff["mode"] if handoff["mode"] in SESSION_MODES else "inherit"
+            existing = db.execute(
+                "SELECT token, mode, project, revision, handoff_id FROM chat_sessions WHERE cid=? AND chat_path=?",
+                (cid, path),
+            ).fetchone()
+            if existing:
+                if draft_token and existing["token"] != draft_token:
+                    raise Problem("conflict", self._text("session.draft_mismatch"))
+                row = db.execute(
+                    "UPDATE chat_sessions SET mode=?, project=?, handoff_id=?, revision=revision+1 "
+                    "WHERE cid=? AND chat_path=? RETURNING token, mode, project, revision",
+                    (eff_mode, eff_project, handoff["id"], cid, path),
+                ).fetchone()
+                token = row["token"]
+                revision = row["revision"]
+            else:
+                token = None
+                if draft_token:
+                    draft = self.get_chat_session(db, cid, draft_token)
+                    if draft and draft["path"].startswith("draft:"):
+                        row = db.execute(
+                            "UPDATE chat_sessions SET chat_path=?, mode=?, project=?, handoff_id=?, revision=revision+1 "
+                            "WHERE cid=? AND token=? RETURNING token, mode, project, revision",
+                            (path, eff_mode, eff_project, handoff["id"], cid, draft_token),
+                        ).fetchone()
+                        token = row["token"]
+                        revision = row["revision"]
+                if token is None:
+                    token = self._generate_session_ticket()
+                    db.execute(
+                        "INSERT INTO chat_sessions(cid,chat_path,token,mode,project,revision,handoff_id) "
+                        "VALUES (?,?,?,?,?,1,?)",
+                        (cid, path, token, eff_mode, eff_project, handoff["id"]),
+                    )
+                    revision = 1
+            if handoff["title"]:
+                base_label = "".join(
+                    ch for ch in unicodedata.normalize("NFC", handoff["title"].strip())
+                    if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+                ).strip()[:28]
+                if base_label:
+                    db.execute("UPDATE session_names SET name=? WHERE token=? AND (name IS NULL OR name='')", (base_label, token))
+            if permanent:
+                db.execute(
+                    "UPDATE session_handoffs SET status='claimed', target_token=? WHERE id=? AND status='ready'",
+                    (token, handoff["id"]),
+                )
+                handoff = db.execute("SELECT * FROM session_handoffs WHERE id=?", (handoff["id"],)).fetchone()
+            return {
+                "sessionToken": token,
+                "mode": eff_mode,
+                "project": eff_project,
+                "revision": revision,
+                "handoff": self._handoff_summary(handoff),
+            }
+
+    def dismiss_session_handoff(self, handoff_id):
+        if not isinstance(handoff_id, str) or not handoff_id.strip():
+            raise Problem("invalid_request", self._text("session.handoff_not_found"))
+        with self.tx() as db:
+            row = db.execute(
+                "UPDATE session_handoffs SET status='dismissed' WHERE id=? RETURNING id",
+                (handoff_id.strip(),),
+            ).fetchone()
+            if not row:
+                raise Problem("not_found", self._text("session.handoff_not_found"))
+            return {"id": row["id"], "dismissed": True}
+
+    def handoff_context_for_session(self, session, *, mark_claimed=True):
+        if not isinstance(session, dict) or not session.get("handoffId"):
+            return None
+        handoff_id = session["handoffId"]
+        with self.tx() if mark_claimed else self.read_tx() as db:
+            row = db.execute("SELECT * FROM session_handoffs WHERE id=?", (handoff_id,)).fetchone()
+            if not row:
+                return None
+            if mark_claimed and row["status"] == "ready":
+                db.execute(
+                    "UPDATE session_handoffs SET status='claimed', target_token=? WHERE id=?",
+                    (session.get("token"), handoff_id),
+                )
+        try:
+            turns = json.loads(row["turns_json"]) if row["turns_json"] else []
+            if not isinstance(turns, list):
+                turns = []
+        except (TypeError, ValueError):
+            turns = []
+        try:
+            plan = json.loads(row["plan_json"]) if row["plan_json"] else None
+            if not isinstance(plan, list):
+                plan = None
+        except (TypeError, ValueError):
+            plan = None
+        total = len(turns)
+        selected = []
+        used_chars = 0
+        start_turn = total + 1
+        for idx in range(total, 0, -1):
+            item = turns[idx - 1]
+            text = str(item.get("text") or "")
+            cost = len(text) + 32
+            if selected and used_chars + cost > HANDOFF_INLINE_BUDGET_CHARS:
+                break
+            selected.append({"turn": idx, "role": item.get("role", "user"), "text": text})
+            used_chars += cost
+            start_turn = idx
+        selected.reverse()
+        has_earlier = total > 0 and start_turn > 1
+        initial_user_turn = None
+        if has_earlier:
+            for idx, item in enumerate(turns[: start_turn - 1], start=1):
+                if item.get("role") == "user":
+                    initial_user_turn = {"turn": idx, "role": "user", "text": str(item.get("text") or "")[:1200]}
+                    break
+        payload = {
+            "handoff_id": row["id"],
+            "notice": (
+                "This session continues a prior conversation after switching Gemini accounts. "
+                "Review recent_turns, last_summary, and last_plan before replying so the user does not need to repeat context. "
+                "If has_earlier_turns is true and older turns are needed, call read_session_handoff."
+            ),
+            "title": row["title"] or "",
+            "source_session_id": row["source_token"],
+            "bound_project": session.get("project") or row["project"],
+            "total_turns": total,
+            "included_turn_range": [start_turn, total] if selected else [0, 0],
+            "has_earlier_turns": has_earlier,
+            "recent_turns": selected,
+        }
+        if initial_user_turn is not None:
+            payload["initial_user_turn"] = initial_user_turn
+        if row["summary"]:
+            payload["last_summary"] = row["summary"]
+        if plan:
+            payload["last_plan"] = plan
+        return payload
+
+    def read_handoff_turns(self, session, *, offset_turn=1, limit_turns=20):
+        if not isinstance(session, dict) or not session.get("handoffId"):
+            return {"handoff_id": None, "total_turns": 0, "turns": [], "next_offset_turn": None}
+        with self.read_tx() as db:
+            row = db.execute("SELECT * FROM session_handoffs WHERE id=?", (session["handoffId"],)).fetchone()
+        if not row:
+            return {"handoff_id": None, "total_turns": 0, "turns": [], "next_offset_turn": None}
+        try:
+            turns = json.loads(row["turns_json"]) if row["turns_json"] else []
+            if not isinstance(turns, list):
+                turns = []
+        except (TypeError, ValueError):
+            turns = []
+        total = len(turns)
+        start = max(1, int(offset_turn))
+        limit = max(1, min(int(limit_turns), 40))
+        end = min(total, start + limit - 1)
+        page = [
+            {"turn": idx, "role": turns[idx - 1].get("role", "user"), "text": str(turns[idx - 1].get("text") or "")}
+            for idx in range(start, end + 1)
+        ] if start <= total else []
+        return {
+            "handoff_id": row["id"],
+            "title": row["title"] or "",
+            "total_turns": total,
+            "turns": page,
+            "next_offset_turn": end + 1 if end < total else None,
         }

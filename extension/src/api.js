@@ -211,6 +211,25 @@ export const setSessionMode = (cid, path, mode) =>
 export const setSessionProject = (cid, path, project) =>
   request("session.project", { cid, path, project });
 
+export const saveSessionHandoff = (options = {}) => {
+  const payload = {};
+  for (const key of ["cid", "path", "title", "turns", "project", "mode"]) {
+    if (options && options[key] !== undefined) payload[key] = options[key];
+  }
+  return request("session.handoff.save", payload);
+};
+
+export const acceptSessionHandoff = (cid, path, handoffId, draftToken = null) =>
+  request("session.handoff.accept", {
+    cid,
+    path,
+    handoffId,
+    ...(draftToken ? { draftToken } : {}),
+  });
+
+export const dismissSessionHandoff = (handoffId) =>
+  request("session.handoff.dismiss", { handoffId });
+
 export const setSessionName = (number, name) => request("session.name", { number, name });
 export const setConnectionName = (cid, name) => request("connections.name", { cid, name });
 export const getServiceCard = async () => (await waitForDesktopApi()).service_card();

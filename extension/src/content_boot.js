@@ -154,6 +154,10 @@
       sendOp("session.ticket", { cid, path, lookupOnly, ...(draftToken ? {draftToken} : {}) }),
     setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
     setSessionProject: (cid, path, project) => sendOp("session.project", { cid, path, project }),
+    saveSessionHandoff: (options = {}) => sendOp("session.handoff.save", options || {}),
+    acceptSessionHandoff: (cid, path, handoffId, draftToken = null) =>
+      sendOp("session.handoff.accept", { cid, path, handoffId, ...(draftToken ? { draftToken } : {}) }),
+    dismissSessionHandoff: (handoffId) => sendOp("session.handoff.dismiss", { handoffId }),
     checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),
     notifyCompletion: ({ title, message }) => sendOp("notify.completion", { title, message }),
     completionNotificationsEnabled: completionNotificationsEnabled === true,

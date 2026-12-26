@@ -34,6 +34,7 @@ import {
   parseFileCardsBlock,
   deactivateGeminiConnector,
   extractConnectorMenuCandidates,
+  extractConversationTurnsForHandoff,
   extractRevealableLocalPath,
   fillChatTicketDraft,
   findComposerEditor,
@@ -6918,6 +6919,171 @@ function makeDoc(...cards) {
   assert.equal(appliedCount, 1);
 
   overlay.destroy();
+}
+
+// 跨账号会话接力（Session Handoff）：DOM 对话提取清洗 + 灵动岛一键保存快照与首页续接/忽略测试
+{
+  // 1. 验证 extractConversationTurnsForHandoff 自动剥离旧会话编号、@工具抬头、内嵌进度条与 GB_FILES_V1 文件卡片块
+  const chatRoot = new MockElement("main");
+  const u1 = new MockElement("user-query");
+  const u1Text = new MockElement("div", { class: "query-text" });
+  u1Text.textContent = "\ufeff@Gemini Bridge\ufeff\n会话编号：GB-1111-2222-3333\n\n请帮我检查音频透传逻辑";
+  u1.append(u1Text);
+
+  const m1 = new MockElement("model-response");
+  const m1Hud = new MockElement("div", { "data-gb-turn-progress": "1" });
+  m1Hud.textContent = "内部进度卡片噪声不应进入快照";
+  const m1Body = new MockElement("div", { class: "markdown-main-panel" });
+  const m1P = new MockElement("p");
+  m1P.textContent = "已定位到音频解码分支，接下来准备修改。";
+  const m1CardsPre = new MockElement("pre");
+  m1CardsPre.textContent = 'GB_FILES_V1\n{"files":[{"label":"audio.py","fileRef":"gbf_0123456789abcdef0123456789abcdef"}]}';
+  m1Body.append(m1Hud, m1P, m1CardsPre);
+  m1.append(m1Body);
+
+  chatRoot.append(u1, m1);
+  const fakeChatDoc = {
+    title: "音频透传排查 - Google Gemini",
+    querySelectorAll: (sel) => chatRoot.querySelectorAll(sel),
+  };
+  const extracted = extractConversationTurnsForHandoff(fakeChatDoc, { connectorName: "Gemini Bridge" });
+  assert.equal(extracted.title, "音频透传排查", "应自动剥离 Google Gemini 页面后缀");
+  assert.equal(extracted.turns.length, 2, "应提取出干净的一问一答");
+  assert.equal(extracted.turns[0].role, "user");
+  assert.equal(extracted.turns[0].text, "请帮我检查音频透传逻辑", "应剥离旧会话编号和 @Gemini Bridge 抬头");
+  assert.equal(extracted.turns[1].role, "model");
+  assert.equal(extracted.turns[1].text, "已定位到音频解码分支，接下来准备修改。", "应剥离内嵌进度条与 GB_FILES_V1 代码块");
+
+  // 2. 验证 fillChatTicketDraft 携带续接提示语写入草稿
+  const draftInput = {
+    tagName: "TEXTAREA",
+    value: "",
+    focus() {},
+    setSelectionRange() {},
+    setRangeText(text) {
+      this.value += text;
+    },
+    dispatchEvent() {},
+  };
+  fillChatTicketDraft(draftInput, "GB-AAAA-BBBB-CCCC", {}, {
+    headerMode: true,
+    promptText: "续接上一账号对话：请先调用 file_access_scope。",
+  });
+  assert.match(draftInput.value, /会话编号：GB-AAAA-BBBB-CCCC/);
+  assert.match(draftInput.value, /续接上一账号对话：请先调用 file_access_scope。/);
+
+  // 3. 验证灵动岛在聊天页展示「保存接力快照」按钮、切到新账号首页后展示「续接对话 + 忽略」按钮
+  const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+  const hDoc = makeDoc(composer, u1, m1);
+  hDoc.title = "跨号续聊测试 - Gemini";
+  globalThis.document = hDoc;
+  globalThis.location = { origin: "https://gemini.google.com", pathname: "/u/0/app/chat-source" };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: globalThis.location,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let savedHandoffReq = null;
+  let pendingHandoffState = null;
+  let dismissedHandoffId = null;
+
+  const handoffOverlay = mountGeminiBridgeOverlay({
+    transport: {
+      mode: "extension",
+      browserKind: "chromium",
+      getDashboard: async () => ({
+        service: { state: "ready", origin: "https://handoff.trycloudflare.com" },
+        enforcement: "active",
+        registry: "ready",
+        capabilities: {
+          command: true,
+          sessionTickets: true,
+          sessionModes: true,
+          sessionProjects: true,
+          sessionHandoff: true,
+        },
+        connections: [{ id: "conn_a1", label: "Gemini · 11111111" }],
+        projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+        plugins: [],
+        policies: [
+          {
+            projectId: "demo",
+            revision: 1,
+            policy: { connectionId: "conn_a1", read: "allow", write: "ask", delete: "deny", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+          },
+        ],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+        ownerNotes: [],
+        progressUpdates: [],
+        chatSessions: [{ cid: "conn_a1", path: "/u/0/app/chat-source", mode: "inherit", project: "demo", revision: 1 }],
+        pendingHandoff: pendingHandoffState,
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+      chatTicket: async () => ({ sessionToken: "GB-1111-2222-3333", mode: "inherit", project: "demo", revision: 1 }),
+      setSessionMode: async () => ({}),
+      setSessionProject: async () => ({}),
+      saveSessionHandoff: async (opts) => {
+        savedHandoffReq = opts;
+        pendingHandoffState = {
+          id: "ho_test123",
+          title: opts.title || "跨号续聊测试",
+          project: opts.project || "demo",
+          mode: "inherit",
+          turnCount: opts.turns?.length || 0,
+          hasPlan: false,
+          status: "ready",
+        };
+        return { handoff: pendingHandoffState };
+      },
+      acceptSessionHandoff: async () => ({
+        sessionToken: "GB-9999-8888-7777",
+        mode: "inherit",
+        project: "demo",
+        revision: 1,
+        handoff: pendingHandoffState,
+      }),
+      dismissSessionHandoff: async (id) => {
+        dismissedHandoffId = id;
+        pendingHandoffState = null;
+        return { id, dismissed: true };
+      },
+    },
+    pollMs: 60000,
+    shadowMode: "open",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const hBottom = hDoc.querySelector('[data-gemini-bridge-host="bottom"]')?._shadow;
+  const prepBtn = hBottom.querySelector('[data-action="prepare-handoff"]');
+  assert.ok(prepBtn, "已进入具体对话时灵动岛应展示跨号续聊快照按钮");
+  prepBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(savedHandoffReq?.path, "/u/0/app/chat-source");
+  assert.equal(savedHandoffReq?.turns?.length, 2);
+  assert.equal(savedHandoffReq?.turns?.[0]?.text, "请帮我检查音频透传逻辑");
+
+  // 切换到账号 2 的新对话首页 /u/1/app
+  globalThis.location.pathname = "/u/1/app";
+  await handoffOverlay.refresh(false);
+  await new Promise((r) => setTimeout(r, 30));
+  const resumeBtn = hBottom.querySelector('[data-action="resume-handoff"]');
+  const dismissBtn = hBottom.querySelector('[data-action="dismiss-handoff"]');
+  assert.ok(resumeBtn && dismissBtn, "切号到新对话首页后灵动岛应显示「续接对话」与忽略按钮");
+  assert.ok((resumeBtn.textContent || "").includes("续接对话"));
+
+  dismissBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(dismissedHandoffId, "ho_test123");
+  assert.equal(hBottom.querySelector('[data-action="resume-handoff"]'), null, "忽略后首页不再显示续接胶囊");
+
+  handoffOverlay.destroy();
 }
 
 await import("./test_notifications.mjs");

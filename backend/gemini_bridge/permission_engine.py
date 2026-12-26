@@ -34,6 +34,7 @@ _PROGRESS_HINT_CALLS = 12
 _PROGRESS_HINT_SECONDS = 90.0
 _PROGRESS_HINT_EXEMPT = frozenset({
     "report_progress",
+    "read_session_handoff",
     "approval_status",
     "cancel_approval",
     "command_status",
@@ -92,7 +93,7 @@ class ProtectedMCP(FastMCP):
                     "_progress_hint": progress_hint,
                 }
                 variants = [original, interrupted]
-                if tool.name not in ("approval_status", "cancel_approval", "report_progress"):
+                if tool.name not in ("approval_status", "cancel_approval", "report_progress", "read_session_handoff"):
                     variants.append(receipt)
                 tool.outputSchema = {"type": "object", "anyOf": variants}
                 if definitions is not None:
@@ -157,6 +158,11 @@ class Permissions:
             need_attention: bool = False,
         ) -> dict:
             """Gemini Web browser-extension HUD only (仅限 Gemini 网页版浏览器扩展进度卡片使用；桌面客户端 App 无需调用): publish a concise mid-turn status update and step checklist without approval. Skip on Gemini desktop app where the HUD is unavailable. Returns a minimal acknowledgement (`{id, ok}`) plus any queued `_owner_messages`."""
+            raise RuntimeError(self._text("permission.authentication_required"))
+
+        @mcp.tool(annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+        def read_session_handoff(offset_turn: int = 1, limit_turns: int = 20) -> dict:
+            """Read paginated conversation turns from a cross-account session handoff snapshot (按轮次分页读取跨账号会话接力的历史对话内容，仅在 file_access_scope 返回 handoff_context.has_earlier_turns=true 且需要查阅更早对话时调用)."""
             raise RuntimeError(self._text("permission.authentication_required"))
 
     @staticmethod
@@ -567,6 +573,18 @@ class Permissions:
                 {"id": entry["id"], "ok": True},
                 self.store.claim_pending_notes(self._session_cid(cid, session), name, session["token"] if session else None),
             )
+        if name == "read_session_handoff":
+            if session and session["mode"] == "disabled":
+                raise PermissionError(t("permission.session_disabled", lang=lang))
+            payload = self.store.read_handoff_turns(
+                session,
+                offset_turn=a.get("offset_turn", 1),
+                limit_turns=a.get("limit_turns", 20),
+            )
+            return self.attach_notes(
+                payload,
+                self.store.claim_pending_notes(self._session_cid(cid, session), name, session["token"] if session else None),
+            )
         if name == "file_access_scope" and not a.get("project") and not a.get("worktree"):
             config = self.projects.config
             default = config["projects"].get(config["default"])
@@ -575,8 +593,12 @@ class Permissions:
                 # Return discovery metadata only, without opening the volume.
                 if session and session["mode"] == "disabled":
                     raise PermissionError(t("permission.session_disabled", lang=lang))
+                discovery = {"project": None, "file_tools_relative_to": None, **self._access_catalog(cid)}
+                if session and session.get("handoffId"):
+                    if handoff_ctx := self.store.handoff_context_for_session(session):
+                        discovery["handoff_context"] = handoff_ctx
                 return self.attach_notes(
-                    {"project": None, "file_tools_relative_to": None, **self._access_catalog(cid)},
+                    discovery,
                     self.store.claim_pending_notes(self._session_cid(cid, session), name, session["token"] if session else None),
                 )
         bound_project = self._bound_project(session)
@@ -948,6 +970,9 @@ class Permissions:
             raw.update(self._access_catalog(cid))
             if not raw["drive_roots_allowed"] and is_drive_root(raw["file_tools_relative_to"]):
                 raw["file_tools_relative_to"] = None
+            if session and session.get("handoffId"):
+                if handoff_ctx := self.store.handoff_context_for_session(session):
+                    raw["handoff_context"] = handoff_ctx
         if name == "run_task":
             self.remember_handle(raw["job_id"], "task", cid, scope, session=session)
         if plugin_tool and plugin_tool.on_result:

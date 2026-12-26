@@ -12,6 +12,7 @@ export const TURN_PROGRESS_FINISH_DEBOUNCE_MS = 800;
 
 export const IGNORED_TOOL_ACTIONS = new Set([
   "report_progress",
+  "read_session_handoff",
   "approval_status",
   "cancel_approval",
   "policy.save",

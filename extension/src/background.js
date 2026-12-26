@@ -29,6 +29,9 @@ import {
   setLanguage,
   setSessionMode,
   setSessionProject,
+  saveSessionHandoff,
+  acceptSessionHandoff,
+  dismissSessionHandoff,
   stopCall,
 } from "./api.js";
 
@@ -346,6 +349,19 @@ async function handleOperation(message, sender) {
       return setSessionMode(message.cid, message.path, message.mode);
     case "session.project":
       return setSessionProject(message.cid, message.path, message.project);
+    case "session.handoff.save": {
+      const payload = {};
+      for (const k of ["cid", "path", "title", "turns", "project", "mode"]) {
+        if (Object.prototype.hasOwnProperty.call(message, k) && message[k] !== undefined) {
+          payload[k] = message[k];
+        }
+      }
+      return saveSessionHandoff(payload);
+    }
+    case "session.handoff.accept":
+      return acceptSessionHandoff(message.cid, message.path, message.handoffId, message.draftToken ?? null);
+    case "session.handoff.dismiss":
+      return dismissSessionHandoff(message.handoffId);
     case "session.name":
       return setSessionName(message.number, message.name);
     case "connections.name":

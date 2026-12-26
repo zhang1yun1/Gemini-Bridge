@@ -33,6 +33,9 @@ export function mountToolbar() {
       moveAnchor: (dx, dy, final) => native.move_anchor(dx, dy, final),
       reportBounds: (...args) => native.toolbar_bounds(...args),
       setConnector: (name, active, cid) => native.set_connector(name, active, cid || ""),
+      acceptDesktopHandoff: (name, cid, handoffId, promptText) =>
+        native.accept_handoff(name, cid || "", handoffId || "", promptText || ""),
+      dismissSessionHandoff: api.dismissSessionHandoff,
       supportsTickets: true,
     };
     const overlay = mountGeminiBridgeOverlay({ transport, theme: theme() });
@@ -67,6 +70,9 @@ export function mountDrawer(service) {
     setSessionName: api.setSessionName,
     setSessionMode: api.setSessionMode,
     setSessionProject: api.setSessionProject,
+    saveSessionHandoff: api.saveSessionHandoff,
+    acceptSessionHandoff: api.acceptSessionHandoff,
+    dismissSessionHandoff: api.dismissSessionHandoff,
     setDesktopSecretUrl: api.setDesktopSecretUrl,
     revealPath: api.revealPath,
     cancelNote: api.cancelNote,

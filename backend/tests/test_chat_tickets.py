@@ -886,3 +886,204 @@ class ChatTicketTests(unittest.TestCase):
                     permissions.verify_ticket(info_ro)
 
             asyncio.run(exercise())
+
+    def test_cross_account_session_handoff_end_to_end(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state, proj_main, proj_sub = root / "state", root / "main", root / "sub"
+            state.mkdir()
+            proj_main.mkdir()
+            proj_sub.mkdir()
+            (proj_sub / "note.txt").write_text("sub-content", encoding="utf-8")
+            save_ui_lang_pref(state, "zh-CN")
+            config = state / "projects.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "default": "main",
+                        "projects": {
+                            "main": {"root": str(proj_main), "tasks": {}, "instructions": []},
+                            "sub": {"root": str(proj_sub), "tasks": {}, "instructions": []},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            origin = "https://handoff.example"
+            active_links = {
+                "link-acc1": "Gemini · 11111111",
+                "link-acc2": "Gemini · 22222222",
+            }
+
+            class HandoffAuth(OwnerAuth):
+                def connections(self):
+                    return dict(active_links)
+
+            auth = HandoffAuth(state / "owner.sqlite3", origin, "fixture")
+            projects = Projects(config, root, state)
+            mcp = ProtectedMCP("Handoff fixture")
+            add_file_tools(mcp, root, state, origin, auth.create_upload_ticket, auth.create_download_ticket, projects=projects)
+            plugins = PluginContext(mcp, projects, state, auth)
+            plugins.capabilities["sessionTickets"] = True
+            plugins.capabilities["sessionModes"] = True
+            plugins.capabilities["sessionProjects"] = True
+            plugins.capabilities["sessionHandoff"] = True
+            permissions = Permissions(mcp, projects, auth, state / "control.sqlite3", plugins, approval_wait=0)
+            permissions.sync_links()
+            store = permissions.store
+
+            for cid_name in ("link-acc1", "link-acc2"):
+                store.save(
+                    "main",
+                    dict(connectionId=cid_name, read="allow", write="allow", delete="deny", push="deny", power="deny", tasks={}, plugins={}),
+                    0,
+                    projects.config["projects"],
+                    set(),
+                )
+                store.save(
+                    "sub",
+                    dict(connectionId=cid_name, read="allow", write="allow", delete="deny", push="deny", power="deny", tasks={}, plugins={}),
+                    0,
+                    projects.config["projects"],
+                    set(),
+                )
+
+            with patch("gemini_bridge.native_host.health", return_value=(origin, {"origin": origin, "port": 47645})):
+                # 1. Empty handoff without session or turns is rejected cleanly.
+                empty_res = dispatch({"v": 1, "op": "session.handoff.save", "path": "/u/0/app/empty-chat", "turns": []}, state)
+                self.assertFalse(empty_res["ok"])
+                self.assertEqual(empty_res["error"]["code"], "invalid_request")
+
+                # 2. Account 1 binds project 'sub', sets mode 'readonly', and records progress.
+                src_token = store.chat_ticket(origin, "link-acc1", "/u/0/app/chat-a1")["sessionToken"]
+                store.set_chat_project(origin, "link-acc1", "/u/0/app/chat-a1", "sub", projects=projects.config["projects"])
+                store.set_chat_mode(origin, "link-acc1", "/u/0/app/chat-a1", "readonly")
+                store.record_progress(
+                    "link-acc1",
+                    "已完成接口梳理，准备开始改造",
+                    stage="plan",
+                    plan=[
+                        {"item": "梳理旧接口", "status": "done"},
+                        {"item": "实现跨号续接", "status": "in_progress"},
+                    ],
+                    session_token=src_token,
+                    project="sub",
+                )
+
+                turns = [
+                    {"role": "user", "text": f"第 {i} 轮提问：" + ("上下文内容 " * 180)}
+                    if i % 2 == 1
+                    else {"role": "model", "text": f"第 {i} 轮回复：" + ("分析结论 " * 180)}
+                    for i in range(1, 21)
+                ]
+                saved = dispatch(
+                    {
+                        "v": 1,
+                        "op": "session.handoff.save",
+                        "cid": "link-acc1",
+                        "path": "/u/0/app/chat-a1",
+                        "title": "跨账号续聊功能设计",
+                        "turns": turns,
+                    },
+                    state,
+                )
+                self.assertTrue(saved["ok"], saved)
+                handoff_meta = saved["data"]["handoff"]
+                self.assertEqual(handoff_meta["project"], "sub")
+                self.assertEqual(handoff_meta["mode"], "readonly")
+                self.assertEqual(handoff_meta["turnCount"], 20)
+                self.assertTrue(handoff_meta["hasPlan"])
+
+                dash1 = dispatch({"v": 1, "op": "dashboard.get"}, state)["data"]
+                self.assertTrue(dash1["capabilities"]["sessionHandoff"])
+                self.assertEqual(dash1["pendingHandoff"]["id"], handoff_meta["id"])
+
+                # 3. Switch to Account 2 on /u/1/app home draft -> accept handoff -> promote draft to /u/1/app/chat-a2.
+                draft_path = f"draft:{uuid.uuid4()}"
+                accepted = dispatch(
+                    {
+                        "v": 1,
+                        "op": "session.handoff.accept",
+                        "cid": "link-acc2",
+                        "path": draft_path,
+                        "handoffId": handoff_meta["id"],
+                    },
+                    state,
+                )
+                self.assertTrue(accepted["ok"], accepted)
+                new_token = accepted["data"]["sessionToken"]
+                self.assertNotEqual(new_token, src_token)
+                self.assertEqual(accepted["data"]["project"], "sub")
+                self.assertEqual(accepted["data"]["mode"], "readonly")
+
+                promoted = dispatch(
+                    {
+                        "v": 1,
+                        "op": "session.ticket",
+                        "cid": "link-acc2",
+                        "path": "/u/1/app/chat-a2",
+                        "draftToken": new_token,
+                    },
+                    state,
+                )
+                self.assertTrue(promoted["ok"], promoted)
+                self.assertEqual(promoted["data"]["sessionToken"], new_token)
+
+                # Once promoted to permanent chat, pendingHandoff is claimed and cleared from home banner.
+                dash2 = dispatch({"v": 1, "op": "dashboard.get", "chatPath": "/u/1/app/chat-a2"}, state)["data"]
+                self.assertIsNone(dash2["pendingHandoff"])
+                matched_sess = next(s for s in dash2["chatSessions"] if s["path"] == "/u/1/app/chat-a2")
+                self.assertEqual(matched_sess["name"], "跨账号续聊功能设计")
+                self.assertEqual(matched_sess["project"], "sub")
+                self.assertEqual(matched_sess["mode"], "readonly")
+
+                async def verify_mcp_handoff():
+                    scope_res = await permissions.call("link-acc2", "file_access_scope", {"session_id": new_token})
+                    scope_data = scope_res.structuredContent or json.loads(scope_res.content[0].text)
+                    self.assertEqual(scope_data["project"], "sub")
+                    self.assertIn("handoff_context", scope_data)
+                    ctx = scope_data["handoff_context"]
+                    self.assertEqual(ctx["handoff_id"], handoff_meta["id"])
+                    self.assertEqual(ctx["source_session_id"], src_token)
+                    self.assertEqual(ctx["total_turns"], 20)
+                    self.assertTrue(ctx["has_earlier_turns"])
+                    self.assertEqual(ctx["initial_user_turn"]["turn"], 1)
+                    self.assertEqual(ctx["last_summary"], "已完成接口梳理，准备开始改造")
+                    self.assertEqual(len(ctx["last_plan"]), 2)
+
+                    # Read earlier paginated turns via read_session_handoff
+                    page1 = await permissions.call(
+                        "link-acc2",
+                        "read_session_handoff",
+                        {"offset_turn": 1, "limit_turns": 5, "session_id": new_token},
+                    )
+                    page_data = page1 if isinstance(page1, dict) else (page1.structuredContent or json.loads(page1.content[0].text))
+                    self.assertEqual([t["turn"] for t in page_data["turns"]], [1, 2, 3, 4, 5])
+                    self.assertEqual(page_data["next_offset_turn"], 6)
+
+                    # Inherited readonly mode MUST still block writes in Account 2!
+                    with self.assertRaises(PermissionError):
+                        await permissions.call(
+                            "link-acc2",
+                            "write_file",
+                            {"path": "blocked.txt", "content": "nope", "session_id": new_token},
+                        )
+
+                asyncio.run(verify_mcp_handoff())
+
+                # 4. Dismissing a newly saved handoff clears pendingHandoff immediately.
+                saved2 = dispatch(
+                    {
+                        "v": 1,
+                        "op": "session.handoff.save",
+                        "path": "/u/1/app/chat-a2",
+                        "turns": [{"role": "user", "text": "hello"}],
+                    },
+                    state,
+                )
+                self.assertTrue(saved2["ok"])
+                hid2 = saved2["data"]["handoff"]["id"]
+                self.assertEqual(dispatch({"v": 1, "op": "dashboard.get"}, state)["data"]["pendingHandoff"]["id"], hid2)
+                dismissed = dispatch({"v": 1, "op": "session.handoff.dismiss", "handoffId": hid2}, state)
+                self.assertTrue(dismissed["ok"])
+                self.assertIsNone(dispatch({"v": 1, "op": "dashboard.get"}, state)["data"]["pendingHandoff"])

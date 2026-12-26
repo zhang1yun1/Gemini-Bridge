@@ -57,6 +57,9 @@ def server_instructions(platform: str | None = None) -> str:
         "Start with `file_access_scope` to inspect the active local checkout, registered projects, Git status, "
         "instruction files, and available tasks. Review inline_instructions or project_instructions before editing. "
         "Read truncated instructions in full and call file_access_scope again after context compression. "
+        "If `file_access_scope` returns `handoff_context` (a cross-account session continuation), review its `recent_turns`, "
+        "`last_summary`, and `last_plan` (calling `read_session_handoff` if `has_earlier_turns` is true and older details are needed) "
+        "and continue seamlessly without asking the user to repeat prior context. "
         "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
         "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
@@ -229,6 +232,7 @@ def build_app(
     extensions.capabilities["sessionTickets"] = True
     extensions.capabilities["sessionModes"] = True
     extensions.capabilities["sessionProjects"] = True
+    extensions.capabilities["sessionHandoff"] = True
     extensions.load(plugins)
     permissions = Permissions(
         mcp, projects, auth, state / "control.sqlite3", extensions, approval_wait=approval_wait, private_cid=secret_cid

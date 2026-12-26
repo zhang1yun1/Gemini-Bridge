@@ -271,6 +271,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
     if store:
         capabilities["ownerNoteScopes"] = True
         capabilities["progressUpdates"] = True
+        capabilities["sessionHandoff"] = True
     capabilities["uiLanguage"] = True
     capabilities["launchDesktop"] = True
     capabilities["connectionSettings"] = True
@@ -306,6 +307,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
         "ownerNotes": store.list_notes(10) if store else [],
         "progressUpdates": store.list_progress(20) if store else [],
         "chatSessions": store.list_chat_sessions(instance, chat_path=chat_path) if store else [],
+        "pendingHandoff": store.pending_handoff() if store else None,
         **summary,
     }
 
@@ -335,6 +337,9 @@ def dispatch(request, directory=None):
             "session.name": {"number", "name"},
             "session.mode": {"cid", "path", "mode"},
             "session.project": {"cid", "path", "project"},
+            "session.handoff.save": set(),
+            "session.handoff.accept": {"cid", "path", "handoffId"},
+            "session.handoff.dismiss": {"handoffId"},
             "prefs.setLanguage": {"lang"},
             "prefs.setDesktopSecretUrl": {"enabled"},
             "connection.save": set(),
@@ -360,6 +365,10 @@ def dispatch(request, directory=None):
             fields[op] |= set(request) & {"mode", "cid", "from", "scope", "sessionPath"}
         if op == "session.ticket":
             fields[op] |= set(request) & {"draftToken", "lookupOnly"}
+        if op == "session.handoff.save":
+            fields[op] |= set(request) & {"cid", "path", "title", "turns", "project", "mode"}
+        if op == "session.handoff.accept":
+            fields[op] |= set(request) & {"draftToken"}
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
         if op == "connection.save":
@@ -451,6 +460,32 @@ def dispatch(request, directory=None):
                 instance, request["cid"], request["path"], request["project"],
                 projects=catalog.get("projects"),
             )
+        elif op == "session.handoff.save":
+            catalog = store.catalog(instance)
+            data = store.save_session_handoff(
+                instance,
+                cid=request.get("cid"),
+                path=request.get("path"),
+                title=request.get("title", ""),
+                turns=request.get("turns"),
+                project=request.get("project"),
+                mode=request.get("mode"),
+                projects=catalog.get("projects"),
+            )
+        elif op == "session.handoff.accept":
+            catalog = store.catalog(instance)
+            if not catalog.get("capabilities", {}).get("sessionTickets"):
+                return error("unavailable", t("native.update_helper", directory=directory))
+            data = store.accept_session_handoff(
+                instance,
+                request["cid"],
+                request["path"],
+                request["handoffId"],
+                request.get("draftToken"),
+                projects=catalog.get("projects"),
+            )
+        elif op == "session.handoff.dismiss":
+            data = store.dismiss_session_handoff(request["handoffId"])
         elif op == "notes.enqueue":
             data = {"note": store.enqueue_note(request["text"], cid=request.get("cid", "*"),
                                                mode=request.get("mode", "note"), sender=request.get("from", "owner"),

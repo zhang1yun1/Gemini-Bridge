@@ -58,6 +58,7 @@
     "sessionTickets": true,
     "sessionModes": true,
     "sessionProjects": true,
+    "sessionHandoff": true,
     "ownerNoteScopes": true,
     "progressUpdates": true,
     "uiLanguage": true
@@ -309,6 +310,11 @@
 - `file_access_scope` 每次重新读取项目规则，保留 `instructions` 路径列表，并在 `inline_instructions` 中返回包含 `path`、`content`、`truncated` 的数组。优先使用 `projects.json` 对应项目的非空 `instructions` 列表，否则读取当前工作树根目录的 `AGENTS.md`，不可用时尝试 `CLAUDE.md`。跳过链接和非 UTF-8 文本。项目可设置 `auto_instructions: false` 关闭自动读取，或用 `instruction_max_bytes` 调整每次正文总字节数（默认 32768 (32 KiB)，最高 65536）。若截断或未包含全部配置文件，请按路径补读。
 - 有会话编号且项目读取权限为 allow 时，若跳过上述入口，首次直接完成的文件或项目工具调用可在对象结果中附带 `project_instructions`。按会话、项目和工作树分别计数，之后跳过 20 次符合条件的调用，再次附带。上下文压缩后可随时调用 `file_access_scope` 刷新。规则随工具结果返回，无法约束已经执行的操作。
 - 修改绑定工作区会递增会话 `revision` 并使该会话名下的待审批请求失效；移除工作区时自动清空绑定该工作区的会话记录并回退全局默认。
+
+宿主声明 `capabilities.sessionHandoff` 后，`dashboard.get` 会额外返回 `pendingHandoff`（最新一条待续接且未过期的跨账号会话快照摘要，无待续接快照时为 `null`），本机界面可通过以下操作实现跨 Gemini 账号对话接力：
+- `session.handoff.save`（`{ "v": 1, "op": "session.handoff.save", "cid"?, "path"?, "title"?, "turns"?, "project"?, "mode"? }`）：将当前对话轮次（已剥离旧凭证与页内扩展 UI 节点）及原会话绑定的工作区、收紧模式与最近 `report_progress` 步骤清单保存为 24 小时有效的本机快照；
+- `session.handoff.accept`（`{ "v": 1, "op": "session.handoff.accept", "cid", "path", "handoffId", "draftToken"? }`）：在新账号的新对话草稿或会话路径下 Fork 签发新会话凭证，继承原工作区与会话收紧模式，并关联 `handoffId`；当该会话转正或首次调用 `file_access_scope` 时，`file_access_scope` 自动在返回对象中附带 `handoff_context`（最近对话轮次、首轮提问、`last_summary` 与 `last_plan`，超长历史可通过免审批只读工具 `read_session_handoff` 分页补读），同时自动将该快照标记为 `claimed`；
+- `session.handoff.dismiss`（`{ "v": 1, "op": "session.handoff.dismiss", "handoffId" }`）：忽略指定的待续接快照。
 
 ### 2.10 中途插话与本机脚本回执
 

@@ -81,7 +81,26 @@ if (!(Test-Path $python)) {
 $backendSpec = if ($Desktop) { (Join-Path $repo 'backend') + '[desktop]' } else { Join-Path $repo 'backend' }
 $packages = @($backendSpec)
 if ($Web) { $packages += Join-Path $repo 'plugins\web' }
-Run $python (@('-m','pip','install') + $packages)
+$uvCandidate = Join-Path (Join-Path $install 'bin') 'uv.exe'
+$hasPip = $false
+try {
+    & $python -c "import pip" *> $null
+    if ($LASTEXITCODE -eq 0) { $hasPip = $true }
+} catch {
+    $hasPip = $false
+}
+if ($hasPip) {
+    Run $python (@('-m','pip','install') + $packages)
+} elseif (Test-Path -LiteralPath $uvCandidate) {
+    Run $uvCandidate (@('pip','install','--python',$python) + $packages)
+} else {
+    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+    if ($uvCmd -and $uvCmd.Source) {
+        Run $uvCmd.Source (@('pip','install','--python',$python) + $packages)
+    } else {
+        Run $python (@('-m','pip','install') + $packages)
+    }
+}
 if ($Desktop) {
     # 将独立桌面伴侣所需的只读前端静态资源与内置 Skill 同步进安装后的包目录
     $pkgRoot = (& $python -c "import gemini_bridge, pathlib; print(pathlib.Path(gemini_bridge.__file__).parent)").Trim()
@@ -103,7 +122,15 @@ if ($Desktop) {
 }
 if ($Web -and !$env:GEMINI_BRIDGE_WEB_BROWSER_BIN) { Run $python @('-m','playwright','install','chromium','--only-shell') }
 $bridge = Join-Path $bin 'gemini-bridge.exe'
-Run $bridge @('init')
+$stateRoot = if ($env:GEMINI_BRIDGE_STATE_DIR) { $env:GEMINI_BRIDGE_STATE_DIR } else { Split-Path -Parent $install }
+if (!(Test-Path -LiteralPath (Join-Path $stateRoot 'projects.json'))) {
+    Run $bridge @('init')
+}
+$distChromium = Join-Path $repo 'dist\chromium'
+$installedChromium = Join-Path $stateRoot 'extension\chromium'
+if ((Test-Path -LiteralPath (Join-Path $distChromium 'manifest.json')) -and (Test-Path -LiteralPath $installedChromium)) {
+    Copy-Item -Path (Join-Path $distChromium '*') -Destination $installedChromium -Recurse -Force
+}
 $arguments = @('install-host')
 $allChromeIds = New-Object System.Collections.Generic.List[string]
 $defaultChromeId = Get-DefaultChromeExtensionId $repo

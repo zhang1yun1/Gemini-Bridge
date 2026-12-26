@@ -721,3 +721,42 @@ class ToolbarApi:
             except ValueError as error:
                 state["ticketError"] = str(error)
             return state
+
+    def accept_handoff(self, name, cid, handoff_id, prompt_text=""):
+        from .desktop_connector import set_connector, fill_ticket
+
+        host = self._host
+        with host.lock:
+            hwnd = self._client()
+            if not hwnd or not cid or not isinstance(handoff_id, str) or not handoff_id.strip():
+                return {"active": False, "available": False}
+            state = set_connector(hwnd, name, True)
+            if not state.get("active"):
+                return state
+            dash = host.api.dispatch({"v": 1, "op": "dashboard.get"}).get("data", {})
+            if not dash.get("capabilities", {}).get("sessionTickets"):
+                return state
+            path = state.get("chatPath") or ""
+            home = HOME.fullmatch(path)
+            if not home and not CHAT_PATH.fullmatch(path):
+                state["ticketError"] = "Cannot identify the current Gemini chat."
+                return state
+            key = "draft:" + str(uuid.uuid4()) if home else path
+            clean_prompt = " ".join(str(prompt_text or "").splitlines()).strip()[:240]
+
+            def get_text():
+                reply = host.api.dispatch(
+                    dict(v=1, op="session.handoff.accept", cid=cid, path=key, handoffId=handoff_id.strip())
+                )
+                if not reply["ok"]:
+                    raise ValueError(reply["error"]["message"])
+                token = reply["data"]["sessionToken"]
+                if home:
+                    host.pending[cid] = token
+                return f"会话编号：{token}\n{clean_prompt}\n\n" if clean_prompt else f"会话编号：{token}\n\n"
+
+            try:
+                state["ticketFilled"] = fill_ticket(hwnd, name, path, get_text)
+            except ValueError as error:
+                state["ticketError"] = str(error)
+            return state
