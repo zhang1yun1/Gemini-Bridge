@@ -937,6 +937,9 @@ class DesktopBridgeApi:
         if (isinstance(request, dict) and request.get("op") == "dashboard.get"
                 and self._drawer and self._drawer.owner == "island" and self._island.toolbar):
             return self._island.toolbar.dashboard(request)
+        if (isinstance(request, dict) and request.get("op") == "session.handoff.save"
+                and not request.get("turns") and self._island and self._island.toolbar):
+            return self._island.toolbar.save_handoff(request)
         return self._dispatch(request)
 
     def _dispatch(self, request):

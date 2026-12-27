@@ -15,6 +15,121 @@ from .control_store import CHAT_PATH
 _lock = threading.Lock()
 _prepared = {}
 
+_TICKET_MARKER_RE = re.compile(r"(?:^|\n)\s*会话编号[：:]\s*GB-[0-9A-Za-z-]+\s*(?=\n|$)")
+_USER_SR_PREFIX_RE = re.compile(r"^(?:You said|你说|你說)\s+", re.IGNORECASE)
+_TITLE_SUFFIX_RE = re.compile(r"\s*[-–—|·]\s*(?:Google\s+)?Gemini\s*$", re.IGNORECASE)
+_TITLE_ONLY_RE = re.compile(r"^(?:Google\s+)?Gemini$", re.IGNORECASE)
+_GB_FILES_FENCE_RE = re.compile(r"```(?:text)?\s*\nGB_FILES_V1\n[\s\S]*?```")
+_GB_FILES_INLINE_RE = re.compile(r"(?:^|\n)GB_FILES_V1\n\{[^\n]*\}\s*(?=\n|$)")
+_PERM_PROMPT_QUESTION_RE = re.compile(
+    r"(?:要?(?:允许|允許)\s*Gemini\s*使用.{1,120}?[吗嗎][？?]|(?:Do you want to\s+)?allow\s+Gemini\s+to\s+use\s+.{1,120}?\?)",
+    re.IGNORECASE,
+)
+_PERM_PROMPT_DENY_RE = re.compile(r"(?:^|\n)\s*(?:不允许|不允許|Don't allow|Deny)\s*(?:\n|$)", re.IGNORECASE)
+_PERM_PROMPT_ALLOW_RE = re.compile(
+    r"(?:^|\n)\s*(?:允许一次|允許一次|始终允许|始終允許|一律允許|Allow once|Always allow)\s*(?:\n|$)",
+    re.IGNORECASE,
+)
+_PERM_USER_REPLY_RE = re.compile(
+    r"^(?:始终允许|始終允許|一律允許|允许一次|允許一次|不允许|不允許|Always allow|Allow once|Don't allow|Deny)$",
+    re.IGNORECASE,
+)
+
+
+def _is_permission_prompt_turn(text):
+    value = str(text or "").strip()
+    if not value or len(value) > 500:
+        return False
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if len(lines) > 12:
+        return False
+    if not _PERM_PROMPT_QUESTION_RE.search(value):
+        return False
+    return bool(_PERM_PROMPT_DENY_RE.search(value) and _PERM_PROMPT_ALLOW_RE.search(value))
+
+
+def _filter_handoff_turns(turns):
+    filtered = []
+    skip_next_approval_reply = False
+    for turn in turns:
+        role = turn.get("role")
+        text = str(turn.get("text") or "").strip()
+        if not text:
+            continue
+        if role == "model" and _is_permission_prompt_turn(text):
+            skip_next_approval_reply = True
+            continue
+        if role == "user" and skip_next_approval_reply and _PERM_USER_REPLY_RE.fullmatch(text):
+            skip_next_approval_reply = False
+            continue
+        skip_next_approval_reply = False
+        filtered.append({"role": role, "text": text})
+    return filtered
+
+
+def _clean_handoff_title(raw_title):
+    title = str(raw_title or "").replace("\ufeff", "").replace("\u200b", "").replace("\ufffc", "").strip()
+    title = _TITLE_SUFFIX_RE.sub("", title)
+    title = _TITLE_ONLY_RE.sub("", title)
+    return " ".join(title.split())[:80]
+
+
+def _clean_handoff_turn_text(raw_text, role, connector_name=""):
+    text = (
+        str(raw_text or "")
+        .replace("\ufeff", "")
+        .replace("\u200b", "")
+        .replace("\ufffc", "")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+    )
+    if role == "user":
+        text = _TICKET_MARKER_RE.sub("\n", text)
+        names = ["Gemini Bridge"]
+        clean_conn = str(connector_name or "").strip().removeprefix("@").strip()
+        if clean_conn and clean_conn.casefold() != "gemini bridge":
+            names.append(clean_conn)
+        for name in names:
+            escaped = re.escape(name)
+            text = re.sub(rf"^\s*@?{escaped}\s*(?:\n+|$)", "", text, flags=re.IGNORECASE)
+            text = re.sub(rf"^\s*@?{escaped}\s+", "", text, flags=re.IGNORECASE)
+        text = _TICKET_MARKER_RE.sub("\n", text)
+    else:
+        text = _GB_FILES_FENCE_RE.sub("", text)
+        text = _GB_FILES_INLINE_RE.sub("\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _find_chat_document(hwnd):
+    from .desktop_island import load_automation
+
+    load_automation()
+    from System import IntPtr
+    from System.Windows.Automation import (
+        AutomationElement, ControlType, PropertyCondition, TreeScope, TreeWalker, ValuePattern,
+    )
+
+    root = AutomationElement.FromHandle(IntPtr(hwnd))
+    chat = root.FindFirst(
+        TreeScope.Descendants, PropertyCondition(AutomationElement.ClassNameProperty, "chat-app")
+    )
+    if chat is None:
+        raise ValueError("Gemini is not ready")
+    walker = TreeWalker.RawViewWalker
+    node = chat
+    for _ in range(10):
+        node = walker.GetParent(node)
+        if node is None:
+            break
+        if node.Current.ControlType == ControlType.Document:
+            document = node.GetCurrentPattern(ValuePattern.Pattern)
+            url = urlsplit(document.Current.Value)
+            if url.scheme != "https" or url.hostname != "gemini.google.com":
+                raise ValueError("Unexpected Gemini document")
+            return chat, node, url.path
+    raise ValueError("Gemini document unavailable")
+
 
 def _name(name):
     value = name.strip().removeprefix("@").strip()
@@ -203,3 +318,135 @@ def has_ticket(hwnd, path, token):
         # The document can be reconstructed while Gemini streams the answer.
         pass
     return False
+
+
+def _uia_find_first(root, predicate, walker, max_depth=12):
+    def walk(node, depth):
+        if node is None or depth > max_depth:
+            return None
+        try:
+            if predicate(node):
+                return node
+        except Exception:
+            return None
+        child = walker.GetFirstChild(node)
+        while child is not None:
+            found = walk(child, depth + 1)
+            if found is not None:
+                return found
+            child = walker.GetNextSibling(child)
+        return None
+
+    return walk(root, 0)
+
+
+def _uia_range_text(text_pattern, node):
+    if node is None:
+        return ""
+    try:
+        text_range = text_pattern.RangeFromChild(node)
+        return str(text_range.GetText(-1) or "") if text_range is not None else ""
+    except Exception:
+        return ""
+
+
+def _extract_user_query_text(query_node, text_pattern, walker):
+    lines = []
+    child = walker.GetFirstChild(query_node)
+    while child is not None:
+        try:
+            classes = set((child.Current.ClassName or "").split())
+        except Exception:
+            classes = set()
+        if not (classes & {"cdk-visually-hidden", "screen-reader-user-query-label"}):
+            chunk = _uia_range_text(text_pattern, child).strip()
+            if chunk:
+                lines.append(chunk)
+        child = walker.GetNextSibling(child)
+    if lines:
+        return "\n".join(lines)
+    raw = _uia_range_text(text_pattern, query_node).strip()
+    return _USER_SR_PREFIX_RE.sub("", raw, count=1)
+
+
+def extract_conversation_turns(hwnd, expected_path=None, connector_name=""):
+    """Read conversation turns from the Gemini desktop window via UI Automation."""
+    with _lock:
+        chat, document_node, path = _find_chat_document(hwnd)
+        if not CHAT_PATH.fullmatch(path):
+            raise ValueError("Open a Gemini conversation first")
+        if expected_path and CHAT_PATH.fullmatch(expected_path) and path != expected_path:
+            raise ValueError("Open the intended Gemini conversation first")
+        from System.Windows.Automation import TextPattern, TreeWalker
+
+        walker = TreeWalker.RawViewWalker
+        text_pattern = document_node.GetCurrentPattern(TextPattern.Pattern)
+        title = _clean_handoff_title(getattr(document_node.Current, "Name", ""))
+        history = _uia_find_first(
+            chat,
+            lambda el: (el.Current.AutomationId or "") == "chat-history",
+            walker,
+            max_depth=14,
+        )
+        if history is None:
+            return {"path": path, "title": title, "turns": []}
+        containers = []
+
+        def collect_containers(node, depth):
+            if node is None or depth > 4:
+                return
+            try:
+                classes = set((node.Current.ClassName or "").split())
+            except Exception:
+                classes = set()
+            if "conversation-container" in classes:
+                containers.append(node)
+                return
+            child = walker.GetFirstChild(node)
+            while child is not None:
+                collect_containers(child, depth + 1)
+                child = walker.GetNextSibling(child)
+
+        collect_containers(history, 0)
+        turns = []
+        for container in containers:
+            query_node = _uia_find_first(
+                container,
+                lambda el: "query-text" in (el.Current.ClassName or "").split(),
+                walker,
+                max_depth=10,
+            )
+            if query_node is None:
+                query_node = _uia_find_first(
+                    container,
+                    lambda el: "query-content" in (el.Current.ClassName or "").split(),
+                    walker,
+                    max_depth=8,
+                )
+            if query_node is not None:
+                raw_user = _extract_user_query_text(query_node, text_pattern, walker)
+                clean_user = _clean_handoff_turn_text(raw_user, "user", connector_name)
+                if clean_user:
+                    turns.append({"role": "user", "text": clean_user})
+            model_node = _uia_find_first(
+                container,
+                lambda el: (el.Current.AutomationId or "").startswith("message-content-id-"),
+                walker,
+                max_depth=8,
+            )
+            if model_node is None:
+                model_node = _uia_find_first(
+                    container,
+                    lambda el: bool(
+                        set((el.Current.ClassName or "").split())
+                        & {"markdown-main-panel", "markdown", "model-response-text"}
+                    ),
+                    walker,
+                    max_depth=10,
+                )
+            if model_node is not None:
+                raw_model = _uia_range_text(text_pattern, model_node)
+                clean_model = _clean_handoff_turn_text(raw_model, "model", connector_name)
+                if clean_model:
+                    turns.append({"role": "model", "text": clean_model})
+        return {"path": path, "title": title, "turns": _filter_handoff_turns(turns)}

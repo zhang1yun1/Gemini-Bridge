@@ -613,3 +613,76 @@ class ToolbarTest(TestCase):
 
         dll.dwmapi.DwmSetWindowAttribute.assert_called_once()
         form.Show.assert_called_once()
+
+    def test_toolbar_handoff_save_enriches_turns_and_allows_dismiss(self):
+        extracted = {
+            "path": "/app/chat123",
+            "title": "Desktop Chat",
+            "turns": [
+                {"role": "user", "text": "Fix the bug"},
+                {"role": "model", "text": "Done."},
+            ],
+        }
+        self.host.api._dispatch.side_effect = lambda req: {"ok": True, "data": {"received": req}}
+        self.host.api.dispatch.side_effect = lambda req: {"ok": True, "data": {"dismissed": True}}
+        with patch(
+            "gemini_bridge.desktop_connector.extract_conversation_turns",
+            return_value=extracted,
+        ) as extract:
+            reply = self.api.dispatch(
+                dict(v=1, op="session.handoff.save", cid="cid-1", path="/app/chat123", turns=[])
+            )
+            extract.assert_called_once_with(42, expected_path="/app/chat123")
+            received = reply["data"]["received"]
+            self.assertEqual(received["title"], "Desktop Chat")
+            self.assertEqual(received["turns"], extracted["turns"])
+            dismiss = self.api.dispatch(dict(v=1, op="session.handoff.dismiss", handoffId="ho_1"))
+            self.assertTrue(dismiss["ok"])
+
+    def test_desktop_handoff_cleaners(self):
+        from gemini_bridge.desktop_connector import (
+            _clean_handoff_title,
+            _clean_handoff_turn_text,
+            _filter_handoff_turns,
+        )
+
+        self.assertEqual(_clean_handoff_title("My Chat - Google Gemini"), "My Chat")
+        self.assertEqual(_clean_handoff_title("Google Gemini"), "")
+        self.assertEqual(
+            _clean_handoff_turn_text("@Gemini Bridge 会话编号：GB-1477-1934-F5F4\n你好", "user"),
+            "你好",
+        )
+        self.assertEqual(
+            _clean_handoff_turn_text("答案如下\n```text\nGB_FILES_V1\n{\"files\":[]}\n```\ufffc", "model"),
+            "答案如下",
+        )
+        raw_turns = [
+            {"role": "user", "text": "请修复这个 bug"},
+            {
+                "role": "model",
+                "text": (
+                    "Gemini Bridge\n"
+                    "要允许 Gemini 使用“patch project files”吗？\n"
+                    "选择允许 Gemini 在此应用上执行操作，无需再询问。查看权限\n"
+                    "不允许\n"
+                    "允许一次\n"
+                    "始终允许"
+                ),
+            },
+            {"role": "user", "text": "始终允许"},
+            {
+                "role": "model",
+                "text": "Gemini Bridge\nAllow Gemini to use \"apply_patch\"?\nDon't allow\nAllow once\nAlways allow",
+            },
+            {"role": "user", "text": "Always allow"},
+            {"role": "model", "text": "已修复完成。"},
+            {"role": "user", "text": "始终允许"},
+        ]
+        self.assertEqual(
+            _filter_handoff_turns(raw_turns),
+            [
+                {"role": "user", "text": "请修复这个 bug"},
+                {"role": "model", "text": "已修复完成。"},
+                {"role": "user", "text": "始终允许"},
+            ],
+        )

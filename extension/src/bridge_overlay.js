@@ -5679,6 +5679,41 @@ function cleanExtractedTurnText(rawText, role, connectorName = "") {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+const HANDOFF_PERM_QUESTION_RE = /(?:要?(?:允许|允許)\s*Gemini\s*使用.{1,120}?[吗嗎][？?]|(?:Do you want to\s+)?allow\s+Gemini\s+to\s+use\s+.{1,120}?\?)/i;
+const HANDOFF_PERM_DENY_RE = /(?:^|\n)\s*(?:不允许|不允許|Don't allow|Deny)\s*(?:\n|$)/i;
+const HANDOFF_PERM_ALLOW_RE = /(?:^|\n)\s*(?:允许一次|允許一次|始终允许|始終允許|一律允許|Allow once|Always allow)\s*(?:\n|$)/i;
+const HANDOFF_PERM_USER_REPLY_RE = /^(?:始终允许|始終允許|一律允許|允许一次|允許一次|不允许|不允許|Always allow|Allow once|Don't allow|Deny)$/i;
+
+function isHandoffPermissionPromptTurn(text) {
+  const value = String(text ?? "").trim();
+  if (!value || value.length > 500) return false;
+  const lines = value.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length > 12) return false;
+  if (!HANDOFF_PERM_QUESTION_RE.test(value)) return false;
+  return HANDOFF_PERM_DENY_RE.test(value) && HANDOFF_PERM_ALLOW_RE.test(value);
+}
+
+function filterHandoffTurns(turns) {
+  const filtered = [];
+  let skipNextApprovalReply = false;
+  for (const item of turns) {
+    const role = item?.role;
+    const text = String(item?.text ?? "").trim();
+    if (!text) continue;
+    if (role === "model" && isHandoffPermissionPromptTurn(text)) {
+      skipNextApprovalReply = true;
+      continue;
+    }
+    if (role === "user" && skipNextApprovalReply && HANDOFF_PERM_USER_REPLY_RE.test(text)) {
+      skipNextApprovalReply = false;
+      continue;
+    }
+    skipNextApprovalReply = false;
+    filtered.push({ role, text });
+  }
+  return filtered;
+}
+
 export function extractConversationTurnsForHandoff(doc = document, { connectorName = "" } = {}) {
   if (!doc || typeof doc.querySelectorAll !== "function") {
     return { title: "", turns: [] };
@@ -5733,7 +5768,7 @@ export function extractConversationTurnsForHandoff(doc = document, { connectorNa
     if (!cleaned) continue;
     collected.push({ node, role, text: cleaned });
   }
-  const turns = collected.map(({ role, text }) => ({ role, text }));
+  const turns = filterHandoffTurns(collected.map(({ role, text }) => ({ role, text })));
   let rawTitle = String(doc.title ?? "").trim();
   rawTitle = rawTitle
     .replace(/\s*[-–—|·]\s*(?:Google\s+)?Gemini\s*$/i, "")
@@ -12977,7 +13012,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         right.append(notesBtn);
       }
 
-      if (!toolbarOnly && !isHomeUrlPath(currentChatPath(dash)) && canUseSessionHandoff(dash)) {
+      if (!isHomeUrlPath(currentChatPath(dash)) && canUseSessionHandoff(dash)) {
         const handoffBarBtn = el(
           "button",
           {

@@ -33,6 +33,7 @@ export function mountToolbar() {
       moveAnchor: (dx, dy, final) => native.move_anchor(dx, dy, final),
       reportBounds: (...args) => native.toolbar_bounds(...args),
       setConnector: (name, active, cid) => native.set_connector(name, active, cid || ""),
+      saveSessionHandoff: api.saveSessionHandoff,
       acceptDesktopHandoff: (name, cid, handoffId, promptText) =>
         native.accept_handoff(name, cid || "", handoffId || "", promptText || ""),
       dismissSessionHandoff: api.dismissSessionHandoff,

@@ -222,6 +222,35 @@ class ToolbarHost:
             reply["data"]["desktopChatPath"] = path
         return reply
 
+    def save_handoff(self, request):
+        from .desktop_connector import extract_conversation_turns
+
+        enriched = dict(request)
+        if not enriched.get("turns"):
+            client = self.island.visible_client
+            hwnd = client[0] if client else None
+            if hwnd:
+                expected_path = enriched.get("path")
+                if not (isinstance(expected_path, str) and CHAT_PATH.fullmatch(expected_path)):
+                    expected_path = None
+                try:
+                    with self.lock:
+                        extracted = extract_conversation_turns(hwnd, expected_path=expected_path)
+                except ValueError as exc:
+                    if not expected_path:
+                        return {"ok": False, "error": {"code": "invalid_request", "message": str(exc)}}
+                    extracted = None
+                except Exception:
+                    extracted = None
+                if extracted:
+                    if extracted.get("path"):
+                        enriched["path"] = extracted["path"]
+                    if not enriched.get("title") and extracted.get("title"):
+                        enriched["title"] = extracted["title"]
+                    if extracted.get("turns"):
+                        enriched["turns"] = extracted["turns"]
+        return self.api._dispatch(enriched)
+
     def create(self, webview, url):
         self.window = webview.create_window(
             "Gemini Bridge Island",
@@ -585,10 +614,14 @@ class ToolbarApi:
             "approvals.list",
             "activity.list",
             "calls.stop",
+            "session.handoff.save",
+            "session.handoff.dismiss",
         }:
             raise ValueError("Unsupported toolbar operation")
         if request["op"] == "dashboard.get":
             return self._host.dashboard(request)
+        if request["op"] == "session.handoff.save":
+            return self._host.save_handoff(request)
         return self._host.api.dispatch(request)
 
     def open_tab(self, tab):
